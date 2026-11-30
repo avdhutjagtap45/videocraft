@@ -95,6 +95,29 @@ def get_best_video_encoder() -> Tuple[str, List[str], str]:
     _cached_best_encoder = ("libx264", ["-preset", "ultrafast", "-crf", "22", "-pix_fmt", "yuv420p"], "💻 CPU Ultrafast x264")
     return _cached_best_encoder
 
+COLOR_GRADE_CATALOG: Dict[str, Dict[str, str]] = {
+    "cinematic_standard": {
+        "name": "🎬 Cinematic Documentary (Balanced Pop)",
+        "filter": "eq=contrast=1.08:saturation=1.12",
+    },
+    "ancient_gold": {
+        "name": "🏛️ Ancient History (Warm Gold & Rich Contrast)",
+        "filter": "eq=contrast=1.10:saturation=1.16:gamma_r=1.04:gamma_b=0.95",
+    },
+    "dark_noir": {
+        "name": "🕵️ Dark Mystery Noir (Moody Slate Contrast)",
+        "filter": "eq=contrast=1.14:brightness=-0.03:saturation=0.84",
+    },
+    "cosmic_deep": {
+        "name": "🌌 Cosmic Deep Space (Rich Blues & Highlights)",
+        "filter": "eq=contrast=1.12:saturation=1.18:gamma_b=1.05",
+    },
+    "clean_broadcast": {
+        "name": "📺 Clean Broadcast (Natural Neutral)",
+        "filter": "eq=contrast=1.03:saturation=1.04",
+    },
+}
+
 AMBIENT_CATALOG: Dict[str, Dict[str, Any]] = {
     "none": {
         "name": "🔇 None (Pure Voice & BGM)",
@@ -392,7 +415,11 @@ def create_overlay_image(
     badge_style: str = "Pill (#01)",
     badge_position: str = "Top Left",
     show_subtitle: bool = True,
-    subtitle_style: str = "Creator Viral"
+    subtitle_style: str = "Creator Viral",
+    epistemic_tag: str = "",
+    timeline_label: str = "",
+    subtitle_position: str = "Bottom",
+    subtitle_scale: float = 1.0,
 ) -> bool:
     """
     Renders a studio-grade RGBA overlay with:
@@ -409,12 +436,13 @@ def create_overlay_image(
         scale_factor = width / base_w
 
         # Scale typography dynamically based on resolution and aspect ratio
+        sub_mult = max(0.70, min(1.40, float(subtitle_scale or 1.0)))
         if is_vertical:
             badge_font_size = max(22, int(32 * scale_factor))
-            sub_font_size = max(36, int(46 * scale_factor))
+            sub_font_size = max(24, int(46 * scale_factor * sub_mult))
         else:
             badge_font_size = max(18, int(26 * scale_factor))
-            sub_font_size = max(24, int(34 * scale_factor))
+            sub_font_size = max(16, int(34 * scale_factor * sub_mult))
 
         badge_font = _get_system_font(badge_font_size, bold=True, text=scene_no)
         sub_font = _get_system_font(sub_font_size, bold=True, text=scene_text or "")
@@ -462,15 +490,53 @@ def create_overlay_image(
                 fill=(248, 250, 252, 255)
             )
 
+        # Optional Documentary Epistemic / Timeline Context Pill (opposite top corner)
+        ctx_badge = ""
+        ctx_outline = (148, 163, 184, 190)
+        if timeline_label:
+            ctx_badge = f"⏳ {timeline_label}"
+            ctx_outline = (250, 204, 21, 210)
+        elif epistemic_tag == "disputed_theory":
+            ctx_badge = "⚖️ DISPUTED THEORY"
+            ctx_outline = (251, 191, 36, 210)
+        elif epistemic_tag == "speculation":
+            ctx_badge = "🔍 HYPOTHESIS"
+            ctx_outline = (167, 139, 250, 210)
+
+        if ctx_badge:
+            ctx_font = _get_system_font(max(16, int(22 * scale_factor)), bold=True, text=ctx_badge)
+            cb = draw.textbbox((0, 0), ctx_badge, font=ctx_font)
+            cw = (cb[2] - cb[0]) + int(34 * scale_factor)
+            ch = (cb[3] - cb[1]) + int(18 * scale_factor)
+            margin_ctx = int(45 * scale_factor)
+            cx = margin_ctx if "right" in badge_position.lower() else (width - cw - margin_ctx)
+            cy = margin_ctx
+            draw.rounded_rectangle(
+                [cx, cy, cx + cw, cy + ch],
+                radius=int(12 * scale_factor),
+                fill=(15, 23, 42, 215),
+                outline=ctx_outline,
+                width=max(1, int(2 * scale_factor)),
+            )
+            draw.text((cx + int(17 * scale_factor), cy + int(8 * scale_factor)), ctx_badge, font=ctx_font, fill=(248, 250, 252, 255))
+
         is_hormozi = "hormozi" in subtitle_style.lower()
         is_mrbeast = "mrbeast" in subtitle_style.lower()
-        is_creator_viral = "creator" in subtitle_style.lower() or "viral" in subtitle_style.lower() or is_hormozi or is_mrbeast
+        is_doc_clean = "documentary" in subtitle_style.lower()
+        is_no_box = "no box" in subtitle_style.lower() or "floating" in subtitle_style.lower()
+        is_creator_viral = "creator" in subtitle_style.lower() or "viral" in subtitle_style.lower() or is_hormozi or is_mrbeast or is_no_box
         sub_font = _get_system_font(sub_font_size, bold=True, impact=(is_hormozi or is_mrbeast), text=scene_text or "")
 
-        # 2. Studio / Creator Subtitles
+        # 2. Studio / Creator Subtitles (auto-scaled so long lines stay within 3 readable lines)
         if show_subtitle and scene_text and scene_text.strip():
             max_sub_w = int(width * (0.88 if is_vertical else 0.82))
             lines = _wrap_text(scene_text.strip(), sub_font, max_sub_w, draw)
+            if len(lines) > 3:
+                sub_font_size = max(14, int(sub_font_size * 0.82))
+                sub_font = _get_system_font(sub_font_size, bold=True, impact=(is_hormozi or is_mrbeast), text=scene_text or "")
+                lines = _wrap_text(scene_text.strip(), sub_font, max_sub_w, draw)
+            if len(lines) > 3:
+                lines = lines[:2] + [" ".join(lines[2:])[:72]]
             if lines:
                 line_height = int(sub_font_size * 1.36)
                 total_text_h = len(lines) * line_height
@@ -485,39 +551,50 @@ def create_overlay_image(
                 box_sub_w = max_w_line + pad_sub_x * 2
 
                 sub_x = (width - box_sub_w) // 2
-                
-                # In Shorts (vertical), position in optical middle zone so YouTube Shorts UI doesn't obscure it
-                if is_vertical:
-                    sub_y = int(height * 0.60) - (box_sub_h // 2)
+
+                pos_low = (subtitle_position or "bottom").lower()
+                if "top" in pos_low:
+                    sub_y = int(height * 0.14)
+                elif "middle" in pos_low or "center" in pos_low:
+                    sub_y = (height - box_sub_h) // 2
                 else:
-                    bottom_margin = int(60 * scale_factor)
-                    sub_y = height - box_sub_h - bottom_margin
+                    # Bottom: for vertical Shorts keep slightly above bottom UI controls
+                    if is_vertical:
+                        sub_y = int(height * 0.68) - (box_sub_h // 2)
+                    else:
+                        bottom_margin = int(60 * scale_factor)
+                        sub_y = height - box_sub_h - bottom_margin
 
                 # Backdrop styling
-                if is_hormozi:
-                    card_fill = (8, 12, 22, 245)
-                    card_outline = (250, 204, 21, 245)  # Viral Gold
-                    card_border_w = max(2, int(3.0 * scale_factor))
-                elif is_mrbeast:
-                    card_fill = (10, 18, 15, 245)
-                    card_outline = (34, 197, 94, 245)  # MrBeast Emerald
-                    card_border_w = max(2, int(3.0 * scale_factor))
-                elif is_creator_viral:
-                    card_fill = (10, 15, 29, 235)
-                    card_outline = (250, 204, 21, 230)  # Classic Creator Gold
-                    card_border_w = max(2, int(2.5 * scale_factor))
-                else:
-                    card_fill = (8, 12, 22, 215)
-                    card_outline = (255, 255, 255, 120)
-                    card_border_w = max(1, int(1.5 * scale_factor))
+                if not is_no_box:
+                    if is_hormozi:
+                        card_fill = (8, 12, 22, 245)
+                        card_outline = (250, 204, 21, 245)  # Viral Gold
+                        card_border_w = max(2, int(3.0 * scale_factor))
+                    elif is_mrbeast:
+                        card_fill = (10, 18, 15, 245)
+                        card_outline = (34, 197, 94, 245)  # MrBeast Emerald
+                        card_border_w = max(2, int(3.0 * scale_factor))
+                    elif is_doc_clean:
+                        card_fill = (10, 14, 24, 190)
+                        card_outline = (217, 119, 6, 200)  # Documentary Amber
+                        card_border_w = max(1, int(2.0 * scale_factor))
+                    elif is_creator_viral:
+                        card_fill = (10, 15, 29, 235)
+                        card_outline = (250, 204, 21, 230)  # Classic Creator Gold
+                        card_border_w = max(2, int(2.5 * scale_factor))
+                    else:
+                        card_fill = (8, 12, 22, 215)
+                        card_outline = (255, 255, 255, 120)
+                        card_border_w = max(1, int(1.5 * scale_factor))
 
-                draw.rounded_rectangle(
-                    [sub_x, sub_y, sub_x + box_sub_w, sub_y + box_sub_h],
-                    radius=int(18 * scale_factor),
-                    fill=card_fill,
-                    outline=card_outline,
-                    width=card_border_w
-                )
+                    draw.rounded_rectangle(
+                        [sub_x, sub_y, sub_x + box_sub_w, sub_y + box_sub_h],
+                        radius=int(18 * scale_factor),
+                        fill=card_fill,
+                        outline=card_outline,
+                        width=card_border_w
+                    )
 
                 # Render text lines with crisp outline stroke & viral word-level trigger highlighting
                 space_box = draw.textbbox((0, 0), " ", font=sub_font)
@@ -655,8 +732,10 @@ def process_scene_clip(
     ken_burns_style: str = "auto",
     scene_index: int = 0,
     cinematic_grade: bool = True,
+    color_grade_preset: str = "cinematic_standard",
     whoosh_sfx: bool = True,
-    sfx_vol: float = 0.35
+    sfx_vol: float = 0.35,
+    long_video_mode: bool = False,
 ) -> bool:
     """
     Master Human Pro Video Processor:
@@ -691,12 +770,12 @@ def process_scene_clip(
         if "out" in style_choice:
             # Smooth Zoom Out: starts slightly punched in (1.15) and gently reveals wider frame (1.0)
             kb_motion = f"zoompan=z='1.15-0.15*(on/{total_frames})':d={total_frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={target_w}x{target_h}:fps={fps}"
-        elif "right" in style_choice and "pan" in style_choice and "left" not in style_choice:
+        elif "pan_lr" in style_choice or "left to right" in style_choice:
             # Smooth Pan Left-to-Right
-            kb_motion = f"zoompan=z='1.10':d={total_frames}:x='(iw-iw/zoom)*(on/{total_frames})':y='ih/2-(ih/zoom/2)':s={target_w}x{target_h}:fps={fps}"
-        elif "left" in style_choice and "pan" in style_choice:
+            kb_motion = f"zoompan=z='1.12':d={total_frames}:x='(iw-iw/zoom)*(on/{total_frames})':y='ih/2-(ih/zoom/2)':s={target_w}x{target_h}:fps={fps}"
+        elif "pan_rl" in style_choice or "right to left" in style_choice:
             # Smooth Pan Right-to-Left
-            kb_motion = f"zoompan=z='1.10':d={total_frames}:x='(iw-iw/zoom)*(1-on/{total_frames})':y='ih/2-(ih/zoom/2)':s={target_w}x{target_h}:fps={fps}"
+            kb_motion = f"zoompan=z='1.12':d={total_frames}:x='(iw-iw/zoom)*(1-on/{total_frames})':y='ih/2-(ih/zoom/2)':s={target_w}x{target_h}:fps={fps}"
         else:
             # Smooth Zoom In: starts standard (1.0) and slowly pushes in for suspense (1.15)
             kb_motion = f"zoompan=z='1.0+0.15*(on/{total_frames})':d={total_frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={target_w}x{target_h}:fps={fps}"
@@ -723,9 +802,10 @@ def process_scene_clip(
         base_video_filter = scale_filter
         cmd += ["-stream_loop", "-1", "-ss", "0", "-t", str(duration), "-i", str(media_path)]
 
-    # High-Performance Cinematic Color Grading (Single-pass fast contrast & saturation)
+    # High-Performance Cinematic Color Grading (Consistent documentary look across scenes)
     if cinematic_grade:
-        base_video_filter += ",eq=contrast=1.08:saturation=1.12"
+        grade_spec = COLOR_GRADE_CATALOG.get(color_grade_preset, COLOR_GRADE_CATALOG["cinematic_standard"])
+        base_video_filter += f",{grade_spec['filter']}"
 
     input_count = 1
     overlay_input_idx = None
@@ -786,15 +866,25 @@ def process_scene_clip(
         filter_complex = f"[0:v]{base_video_filter}[v];{audio_filter}"
 
     best_enc, best_flags, _ = get_best_video_encoder()
+    enc_flags = list(best_flags)
+    audio_bitrate = "192k"
+    if long_video_mode:
+        # Cloud-safe 1080p bitrate budget so even 40-50 min videos fit comfortably under ~450 MB
+        if best_enc == "libx264":
+            enc_flags = ["-preset", "veryfast", "-crf", "24", "-maxrate", "1350k", "-bufsize", "2700k", "-pix_fmt", "yuv420p"]
+        else:
+            enc_flags = [*enc_flags, "-b:v", "1250k", "-maxrate", "1500k", "-bufsize", "3000k"]
+        audio_bitrate = "128k"
+
     cmd += [
         "-threads", "0",
         "-filter_complex", filter_complex,
         "-map", "[v]",
         "-map", "[a]",
         "-c:v", best_enc,
-        *best_flags,
+        *enc_flags,
         "-c:a", "aac",
-        "-b:a", "192k",
+        "-b:a", audio_bitrate,
         "-t", str(duration),
         "-movflags", "+faststart",
         str(output_path)
@@ -861,7 +951,8 @@ def add_background_music_to_video(
     output_path: Path,
     bgm_volume: float = 0.12,
     fade_out_duration: float = 2.0,
-    ambient_key: str = "none"
+    ambient_key: str = "none",
+    ducking_ratio: float = 8.0,
 ) -> bool:
     """
     Mixes suspense/cinematic background music & atmospheric soundscape under the video's voiceover narration track:
@@ -943,12 +1034,13 @@ def add_background_music_to_video(
     ]
 
     if bgm_in_idx is not None:
+        safe_ratio = max(1.0, min(20.0, float(ducking_ratio or 8.0)))
         filter_parts.append(
             f"[{bgm_in_idx}:a]volume={bgm_peak:.3f},"
             f"afade=t=in:st=0:d=1.0,"
             f"afade=t=out:st={st_fade:.2f}:d={fade_out_duration:.2f},"
             f"aformat=channel_layouts=stereo:sample_rates=44100[bgm_raw];"
-            f"[bgm_raw][narr]sidechaincompress=threshold=0.03:ratio=8:attack=40:release=350[ducked_bgm]"
+            f"[bgm_raw][narr]sidechaincompress=threshold=0.03:ratio={safe_ratio:.1f}:attack=40:release=350[ducked_bgm]"
         )
         mix_inputs.append("[ducked_bgm]")
 
@@ -989,45 +1081,18 @@ def add_background_music_to_video(
     except Exception as e:
         print(f"Sidechain BGM exception: {e}")
 
-    # Fallback 2: Standard amix ducking with video stream copy
-    filter_complex_amix = (
-        f"[1:a]volume={bgm_volume:.3f},"
-        f"afade=t=in:st=0:d=1.0,"
-        f"afade=t=out:st={st_fade:.2f}:d={fade_out_duration:.2f},"
-        f"aformat=channel_layouts=stereo:sample_rates=44100[bgm];"
-        f"[0:a]volume=1.30,aformat=channel_layouts=stereo:sample_rates=44100[narr];"
-        f"[narr][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
-    )
+    # Fallback 2: Standard amix ducking with video stream copy (only when bgm_path exists)
+    if has_bgm:
+        filter_complex_amix = (
+            f"[1:a]volume={bgm_volume:.3f},"
+            f"afade=t=in:st=0:d=1.0,"
+            f"afade=t=out:st={st_fade:.2f}:d={fade_out_duration:.2f},"
+            f"aformat=channel_layouts=stereo:sample_rates=44100[bgm];"
+            f"[0:a]volume=1.30,aformat=channel_layouts=stereo:sample_rates=44100[narr];"
+            f"[narr][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
+        )
 
-    cmd_amix = [
-        ffmpeg, "-y",
-        "-fflags", "+genpts",
-        "-avoid_negative_ts", "make_zero",
-        "-i", str(video_path),
-        "-stream_loop", "-1", "-i", str(bgm_path),
-        "-filter_complex", filter_complex_amix,
-        "-map", "0:v",
-        "-map", "[aout]",
-        "-c:v", "copy",
-        "-c:a", "aac", "-b:a", "192k",
-        "-t", str(dur),
-        "-movflags", "+faststart",
-        str(output_path)
-    ]
-    try:
-        res2 = subprocess.run(cmd_amix, capture_output=True, text=True, timeout=bgm_timeout)
-        if res2.returncode == 0 and output_path.exists() and output_path.stat().st_size > 0:
-            try:
-                os.utime(output_path, None)
-            except Exception:
-                pass
-            return True
-    except Exception as e_amix:
-        print(f"Amix fallback error: {e_amix}")
-
-    # Fallback 3: Re-encode video if stream copy container failed
-    try:
-        cmd_fb = [
+        cmd_amix = [
             ffmpeg, "-y",
             "-fflags", "+genpts",
             "-avoid_negative_ts", "make_zero",
@@ -1036,28 +1101,73 @@ def add_background_music_to_video(
             "-filter_complex", filter_complex_amix,
             "-map", "0:v",
             "-map", "[aout]",
-            "-threads", "0",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-maxrate", "6000k", "-bufsize", "12000k",
+            "-c:v", "copy",
             "-c:a", "aac", "-b:a", "192k",
             "-t", str(dur),
             "-movflags", "+faststart",
             str(output_path)
         ]
-        res_fb = subprocess.run(cmd_fb, capture_output=True, text=True, timeout=max(1800, int(dur * 4)))
-        ok_fb = res_fb.returncode == 0 and output_path.exists() and output_path.stat().st_size > 0
-        if ok_fb:
-            try:
-                os.utime(output_path, None)
-            except Exception:
-                pass
-        return ok_fb
-    except Exception as e2:
-        print(f"BGM fallback exception: {e2}")
-        return False
+        try:
+            res2 = subprocess.run(cmd_amix, capture_output=True, text=True, timeout=bgm_timeout)
+            if res2.returncode == 0 and output_path.exists() and output_path.stat().st_size > 0:
+                try:
+                    os.utime(output_path, None)
+                except Exception:
+                    pass
+                return True
+        except Exception as e_amix:
+            print(f"Amix fallback error: {e_amix}")
+
+        # Fallback 3: Re-encode video if stream copy container failed
+        try:
+            cmd_fb = [
+                ffmpeg, "-y",
+                "-fflags", "+genpts",
+                "-avoid_negative_ts", "make_zero",
+                "-i", str(video_path),
+                "-stream_loop", "-1", "-i", str(bgm_path),
+                "-filter_complex", filter_complex_amix,
+                "-map", "0:v",
+                "-map", "[aout]",
+                "-threads", "0",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-maxrate", "6000k", "-bufsize", "12000k",
+                "-c:a", "aac", "-b:a", "192k",
+                "-t", str(dur),
+                "-movflags", "+faststart",
+                str(output_path)
+            ]
+            res_fb = subprocess.run(cmd_fb, capture_output=True, text=True, timeout=max(1800, int(dur * 4)))
+            ok_fb = res_fb.returncode == 0 and output_path.exists() and output_path.stat().st_size > 0
+            if ok_fb:
+                try:
+                    os.utime(output_path, None)
+                except Exception:
+                    pass
+            return ok_fb
+        except Exception as e2:
+            print(f"BGM fallback exception: {e2}")
+    return False
 
 
-def merge_clips_to_final_video(clip_paths: List[Any], output_video_path: Path) -> bool:
-    """Concatenate multiple scene clips into one final video using FFmpeg with resilient fallback."""
+def _probe_duration_seconds(media_path: Path) -> float:
+    ffmpeg = get_ffmpeg_path()
+    try:
+        r = subprocess.run([ffmpeg, "-i", str(media_path)], stderr=subprocess.PIPE, stdout=subprocess.PIPE, text=True, timeout=12)
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:[.,]\d+)?)", r.stderr)
+        if m:
+            return max(0.2, float(m.group(1)) * 3600 + float(m.group(2)) * 60 + float(m.group(3).replace(",", ".")))
+    except Exception:
+        pass
+    return 4.0
+
+
+def merge_clips_to_final_video(
+    clip_paths: List[Any],
+    output_video_path: Path,
+    transition_mode: str = "none",
+    transition_duration: float = 0.35,
+) -> bool:
+    """Concatenate multiple scene clips into one final video using FFmpeg with optional smooth xfade dissolve and resilient fallback."""
     if not clip_paths:
         return False
     
@@ -1088,6 +1198,47 @@ def merge_clips_to_final_video(clip_paths: List[Any], output_video_path: Path) -
     ffmpeg = get_ffmpeg_path()
     temp_dir = output_video_path.parent / f"temp_merge_{int(time.time()*1000)}"
     temp_dir.mkdir(parents=True, exist_ok=True)
+
+    # Optional Strategy 0: Smooth Cinematic Dissolve (xfade) for <= 20 clips to remain fast & Cloud-safe
+    if transition_mode == "fade_dissolve" and 2 <= len(valid_clips) <= 20:
+        try:
+            durs = [_probe_duration_seconds(p) for p in valid_clips]
+            td = min(0.5, max(0.2, float(transition_duration)))
+            if all(d > td * 2.5 for d in durs):
+                inputs = []
+                for p in valid_clips:
+                    inputs.extend(["-i", str(p)])
+                v_filters = []
+                a_filters = []
+                cur_v = "[0:v]"
+                cur_a = "[0:a]"
+                cum = durs[0]
+                for idx in range(1, len(valid_clips)):
+                    offset = max(0.1, round(cum - td, 3))
+                    v_out = f"[v{idx}]" if idx < len(valid_clips) - 1 else "[vout]"
+                    a_out = f"[a{idx}]" if idx < len(valid_clips) - 1 else "[aout]"
+                    v_filters.append(f"{cur_v}[{idx}:v]xfade=transition=fade:duration={td}:offset={offset}{v_out}")
+                    a_filters.append(f"{cur_a}[{idx}:a]acrossfade=d={td}{a_out}")
+                    cur_v = v_out
+                    cur_a = a_out
+                    cum = cum + durs[idx] - td
+                fc = ";".join(v_filters + a_filters)
+                best_enc, best_flags, _ = get_best_video_encoder()
+                cmd_xf = [
+                    ffmpeg, "-y", *inputs,
+                    "-filter_complex", fc,
+                    "-map", "[vout]", "-map", "[aout]",
+                    "-c:v", best_enc, *best_flags,
+                    "-c:a", "aac", "-b:a", "192k",
+                    "-movflags", "+faststart",
+                    str(output_video_path),
+                ]
+                r_xf = subprocess.run(cmd_xf, capture_output=True, text=True, timeout=max(300, len(valid_clips) * 20))
+                if r_xf.returncode == 0 and output_video_path.exists() and output_video_path.stat().st_size > 0:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                    return True
+        except Exception as xf_err:
+            print(f"xfade transition fallback to fast concat: {xf_err}")
 
     # Strategy 1: Concat Demuxer with Stream Copy (Instant 1-second merge, zero quality loss, 0 MB disk bloat)
     try:
@@ -1173,6 +1324,10 @@ def merge_clips_to_final_video(clip_paths: List[Any], output_video_path: Path) -
                 for ts_p in ts_files:
                     with open(ts_p, "rb") as in_f:
                         shutil.copyfileobj(in_f, out_f, 1024 * 1024)
+                    try:
+                        ts_p.unlink(missing_ok=True)
+                    except Exception:
+                        pass
 
             cmd_ts_merge = [
                 ffmpeg, "-y",

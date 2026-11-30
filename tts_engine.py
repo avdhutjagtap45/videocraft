@@ -293,6 +293,8 @@ def generate_human_voiceover(
     rate: str = "+0%",
     elevenlabs_key: str = "",
     openai_key: str = "",
+    pronunciation_glossary: Optional[Dict[str, str]] = None,
+    trim_silence: bool = True,
     **kwargs
 ) -> Optional[float]:
     """
@@ -313,6 +315,18 @@ def generate_human_voiceover(
     if not clean_text:
         return None
 
+    try:
+        from audio_qc import apply_pronunciation_guide, trim_edge_silence
+        clean_text = apply_pronunciation_guide(clean_text, use_default_historical=True, custom_glossary=pronunciation_glossary)
+    except Exception:
+        trim_edge_silence = None
+
+    def _finalize_audio(path_obj: Path) -> float:
+        humanize_vocal_audio(path_obj)
+        if trim_silence and trim_edge_silence is not None:
+            trim_edge_silence(path_obj)
+        return get_audio_duration(path_obj)
+
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -320,8 +334,7 @@ def generate_human_voiceover(
     if voice.startswith("elevenlabs_"):
         ok_el = _synthesize_elevenlabs(clean_text, voice, output_path, api_key=elevenlabs_key)
         if ok_el and output_path.exists() and output_path.stat().st_size > 500:
-            humanize_vocal_audio(output_path)
-            return get_audio_duration(output_path)
+            return _finalize_audio(output_path)
         # Fall back to free edge-tts voice if no key or error
         voice = "mr-IN-ManoharNeural" if any('\u0900' <= ch <= '\u097f' for ch in clean_text) else "en-US-ChristopherNeural"
 
@@ -329,8 +342,7 @@ def generate_human_voiceover(
     if voice.startswith("openai_"):
         ok_oa = _synthesize_openai_tts(clean_text, voice, output_path, api_key=openai_key)
         if ok_oa and output_path.exists() and output_path.stat().st_size > 500:
-            humanize_vocal_audio(output_path)
-            return get_audio_duration(output_path)
+            return _finalize_audio(output_path)
         # Fall back to free edge-tts voice if no key or error
         voice = "mr-IN-ManoharNeural" if any('\u0900' <= ch <= '\u097f' for ch in clean_text) else "en-US-ChristopherNeural"
 
@@ -341,9 +353,7 @@ def generate_human_voiceover(
             try:
                 _run_in_worker_thread(_synthesize_edge_tts, clean_text, voice, output_path, rate)
                 if output_path.exists() and output_path.stat().st_size > 500:
-                    humanize_vocal_audio(output_path)
-                    dur = get_audio_duration(output_path)
-                    return dur
+                    return _finalize_audio(output_path)
             except Exception as e:
                 print(f"[Attempt {attempt+1}] Edge-TTS worker error for '{voice}': {e}")
                 if output_path.exists() and output_path.stat().st_size < 500:
@@ -364,8 +374,7 @@ def generate_human_voiceover(
             ]
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=35)
             if res.returncode == 0 and output_path.exists() and output_path.stat().st_size > 500:
-                humanize_vocal_audio(output_path)
-                return get_audio_duration(output_path)
+                return _finalize_audio(output_path)
             else:
                 print(f"Edge-TTS CLI returned code {res.returncode}: {res.stderr[-200:]}")
         except Exception as e2:
@@ -375,8 +384,7 @@ def generate_human_voiceover(
         print(f"Activating bulletproof gTTS fallback for voiceover...")
         ok_gtts = _synthesize_gtts_fallback(clean_text, voice, output_path, rate)
         if ok_gtts and output_path.exists() and output_path.stat().st_size > 500:
-            humanize_vocal_audio(output_path)
-            dur = get_audio_duration(output_path)
+            dur = _finalize_audio(output_path)
             print(f"gTTS fallback generated successfully ({dur:.2f}s, {output_path.stat().st_size} bytes)")
             return dur
 

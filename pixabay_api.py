@@ -525,50 +525,85 @@ def search_assets(
     main_topic: str = "",
     is_first_3_mins: bool = False,
     pexels_key: str = DEFAULT_PEXELS_KEY,
+    search_queries: Optional[List[str]] = None,
+    scene_spec: Optional[Dict[str, Any]] = None,
+    min_match_score: float = 0.30,
+    enable_nasa: bool = True,
+    enable_archive: bool = True,
     **kwargs
 ) -> List[Dict[str, Any]]:
     """
-    Search assets across the COMPLETE OPEN INTERNET:
-    1. Wikipedia Global Knowledge (Authentic historical, scientific & cultural images)
-    2. Wikimedia Commons (Public domain archive photos & monuments)
-    3. Open Web Live Search (Google / Bing entire web images)
-    4. Pixabay Videos & Stock Images (1080p Royalty Free)
-    5. FLUX 8K AI Photorealism (Midjourney-grade scene illustration)
-    6. StudioBrain Topic Relevance Ranking
+    Search assets across free & open documentary sources:
+    1. Wikipedia Global Knowledge & Wikimedia Commons (Public domain archive)
+    2. NASA Image & Video Library & Internet Archive (optional historical/space adapters)
+    3. Open Web Search, Pixabay & Pexels 1080p/4K footage
+    4. FLUX 8K AI Photorealism fallback
+    5. Contextual relevance & watermark filtering + StudioBrain ranking
     """
+    from media_sources import (
+        enrich_asset_metadata,
+        is_watermarked_or_junk,
+        search_internet_archive,
+        search_nasa_library,
+    )
+    from visual_matcher import score_candidate_match
+
     results: List[Dict[str, Any]] = []
     seen_ids: Set[str] = set()
 
     def _add_results(new_items: List[Dict[str, Any]], kw: str):
         for item in new_items:
-            if item["id"] not in seen_ids:
-                seen_ids.add(item["id"])
-                item["matched_keyword"] = kw
-                results.append(item)
+            if is_watermarked_or_junk(item):
+                continue
+            enriched = enrich_asset_metadata(item)
+            if enriched["id"] not in seen_ids:
+                seen_ids.add(enriched["id"])
+                enriched["matched_keyword"] = kw
+                m_score, m_break = score_candidate_match(
+                    enriched,
+                    scene_spec=scene_spec,
+                    main_topic=main_topic,
+                    orientation=orientation,
+                )
+                enriched["match_score"] = m_score
+                enriched["match_breakdown"] = m_break
+                enriched["match_note"] = "Visual/metadata match score (not historical fact verification)"
+                results.append(enriched)
 
     clean_t = main_topic.strip() if main_topic else ""
+    extra_queries = [q.strip() for q in (search_queries or []) if q and q.strip()]
+    primary_query = extra_queries[0] if extra_queries else query
+
+    # Detect space/science context for NASA adapter
+    ctx_blob = f"{clean_t} {primary_query} {sentence}".lower()
+    is_space_or_science = any(
+        w in ctx_blob for w in ("space", "nasa", "planet", "galaxy", "black hole", "star", "cosmos", "mars", "moon", "apollo", "telescope", "orbit", "earth", "universe")
+    )
+    is_historical_or_mystery = any(
+        w in ctx_blob for w in ("ancient", "history", "pyramid", "temple", "ruins", "museum", "artifact", "manuscript", "war", "mystery", "civilization", "archive")
+    )
 
     # =========================================================================
     # 🎯 FIRST 3 MINUTES: STRICT TOPIC LOCK ACROSS THE COMPLETE OPEN WEB
-    # Searches across the COMPLETE INTERNET for genuine topic images & videos!
     # =========================================================================
     if is_first_3_mins and clean_t:
-        search_target = f"{clean_t} {query}".strip()[:90]
+        search_target = f"{clean_t} {primary_query}".strip()[:90] if clean_t.lower() not in primary_query.lower() else primary_query[:90]
 
-        # 1. Search Wikipedia Global Knowledge for real photos & paintings
         _add_results(search_wikipedia_images(search_target, per_page=6), search_target)
-        if query and query.lower() != clean_t.lower():
+        if primary_query and primary_query.lower() != clean_t.lower():
             _add_results(search_wikipedia_images(clean_t, per_page=4), clean_t)
 
-        # 2. Search Wikimedia Commons (100% Free Public Domain)
         _add_results(search_wikimedia_commons(clean_t, per_page=8), clean_t)
-        if query and query.lower() != clean_t.lower():
+        if primary_query and primary_query.lower() != clean_t.lower():
             _add_results(search_wikimedia_commons(search_target, per_page=6), search_target)
 
-        # 3. Search the COMPLETE OPEN INTERNET (Live web images from all websites)
+        if enable_nasa and is_space_or_science:
+            _add_results(search_nasa_library(search_target, media_type=media_type, per_page=6), search_target)
+        if enable_archive and is_historical_or_mystery:
+            _add_results(search_internet_archive(clean_t, media_type=media_type, per_page=4), clean_t)
+
         _add_results(search_open_web_images(search_target, per_page=8), search_target)
 
-        # 4. Search Pixabay & Pexels stock footage & photos
         if media_type in ["both", "video"]:
             _add_results(search_pixabay_videos(search_target, key, orientation, per_page), search_target)
             if pexels_key:
@@ -577,13 +612,25 @@ def search_assets(
         if pexels_key:
             _add_results(search_pexels_photos(search_target, pexels_key, orientation, per_page), search_target)
 
-        # 5. Strict filter: discard any generic off-topic candidates
+        # Try secondary contextual queries if pool is thin
+        for alt_q in extra_queries[1:3]:
+            if len(results) >= 6:
+                break
+            _add_results(search_wikimedia_commons(alt_q, per_page=5), alt_q)
+            _add_results(search_pixabay_videos(alt_q, key, orientation, per_page), alt_q)
+
         t_words = [w for w in re.findall(r'[a-zA-Z0-9]{3,}', clean_t.lower()) if w not in ("the", "and", "for", "with", "video", "clip")]
         if t_words and results:
             filtered_strict = []
             for r in results:
-                # Always accept Open Web, Wikipedia, FLUX AI, or Wikimedia Commons topic searches
-                if r.get("is_ai_generated") or "Wikipedia" in r.get("source", "") or "Wikimedia" in r.get("source", "") or "Web" in r.get("source", ""):
+                if (
+                    r.get("is_ai_generated")
+                    or "Wikipedia" in r.get("source", "")
+                    or "Wikimedia" in r.get("source", "")
+                    or "NASA" in r.get("source", "")
+                    or "Internet Archive" in r.get("source", "")
+                    or "Web" in r.get("source", "")
+                ):
                     filtered_strict.append(r)
                     continue
                 cand_text = f"{r.get('tags', '')} {r.get('matched_keyword', '')}".lower()
@@ -591,50 +638,64 @@ def search_assets(
                     filtered_strict.append(r)
             results = filtered_strict
 
-        # 6. If no authentic visual exists anywhere on the web, generate 8K FLUX AI visual:
+        # Filter unsuitable low-match stock candidates instead of forcing junk footage
+        quality_results = [r for r in results if r.get("match_score", 0.0) >= min_match_score or r.get("is_ai_generated")]
+        if quality_results:
+            results = quality_results
+
         if not results and allow_ai_fallback:
-            prompt_to_use = dalle_prompt or f"Cinematic 8k photorealistic documentary scene of {clean_t}: {sentence or query}, 35mm photography, national geographic cinematography, highly detailed, photorealistic masterpiece"
+            prompt_to_use = dalle_prompt or f"Cinematic 8k photorealistic documentary scene of {clean_t}: {sentence or primary_query}, 35mm photography, national geographic cinematography, highly detailed, photorealistic masterpiece"
             ai_asset = generate_ai_image(prompt=prompt_to_use, openai_key=openai_key)
             if ai_asset:
                 _add_results([ai_asset], "FLUX 8K Topic AI Visual")
 
         try:
             from studio_brain import StudioBrain
-            results = StudioBrain.rank_and_filter_candidates(results, keyword=query, main_topic=clean_t, is_scene_1_hook=False)
+            results = StudioBrain.rank_and_filter_candidates(results, keyword=primary_query, main_topic=clean_t, is_scene_1_hook=False)
         except Exception:
             pass
+        results.sort(key=lambda x: (x.get("match_score", 0.0), x.get("_learning_score", 0)), reverse=True)
         return results
 
     # =========================================================================
     # NORMAL FLOW (AFTER 3 MINUTES / STANDARD PIPELINE)
-    # Complete internet search + Wikipedia + Pixabay videos + Pexels + Wikimedia Commons
     # =========================================================================
-    # Stage 1: Wikipedia Global Knowledge for exact script entities
-    _add_results(search_wikipedia_images(query, per_page=5), query)
+    _add_results(search_wikipedia_images(primary_query, per_page=5), primary_query)
     if clean_t and len(results) < 4:
-        _add_results(search_wikipedia_images(f"{clean_t} {query}".strip()[:90], per_page=4), f"{clean_t} {query}")
+        _add_results(search_wikipedia_images(f"{clean_t} {primary_query}".strip()[:90], per_page=4), f"{clean_t} {primary_query}")
 
-    # Stage 2: Live Open Web Search for exact script entities
-    _add_results(search_open_web_images(query, per_page=6), query)
+    if enable_nasa and is_space_or_science:
+        _add_results(search_nasa_library(primary_query, media_type=media_type, per_page=6), primary_query)
+    if enable_archive and is_historical_or_mystery:
+        _add_results(search_internet_archive(primary_query, media_type=media_type, per_page=4), primary_query)
+
+    _add_results(search_open_web_images(primary_query, per_page=6), primary_query)
     if clean_t and len(results) < 5:
-        _add_results(search_open_web_images(f"{clean_t} {query}".strip()[:90], per_page=6), f"{clean_t} {query}")
+        _add_results(search_open_web_images(f"{clean_t} {primary_query}".strip()[:90], per_page=6), f"{clean_t} {primary_query}")
 
-    # Stage 2: Pixabay & Pexels Videos & Images
     if media_type in ["both", "video"]:
-        _add_results(search_pixabay_videos(query, key, orientation, per_page), query)
+        _add_results(search_pixabay_videos(primary_query, key, orientation, per_page), primary_query)
         if pexels_key:
-            _add_results(search_pexels_videos(query, pexels_key, orientation, per_page), query)
+            _add_results(search_pexels_videos(primary_query, pexels_key, orientation, per_page), primary_query)
     if media_type in ["both", "image"]:
-        _add_results(search_pixabay_images(query, key, orientation, per_page), query)
+        _add_results(search_pixabay_images(primary_query, key, orientation, per_page), primary_query)
         if pexels_key:
-            _add_results(search_pexels_photos(query, pexels_key, orientation, per_page), query)
+            _add_results(search_pexels_photos(primary_query, pexels_key, orientation, per_page), primary_query)
 
-    # Stage 3: Wikimedia Commons for historical/cultural authenticity
     if clean_t and len(results) < 6:
-        _add_results(search_wikimedia_commons(f"{clean_t} {query}"[:80], per_page=6), f"{clean_t} {query}")
+        _add_results(search_wikimedia_commons(f"{clean_t} {primary_query}"[:80], per_page=6), f"{clean_t} {primary_query}")
 
-    # Stage 4: Sub-phrase / alternative words derived from the sentence
-    words = query.strip().split()
+    # Contextual secondary queries from Phase 1
+    for alt_q in extra_queries[1:3]:
+        if len(results) >= 6:
+            break
+        _add_results(search_wikimedia_commons(alt_q, per_page=4), alt_q)
+        if media_type in ["both", "video"]:
+            _add_results(search_pixabay_videos(alt_q, key, orientation, per_page), alt_q)
+            if pexels_key:
+                _add_results(search_pexels_videos(alt_q, pexels_key, orientation, per_page), alt_q)
+
+    words = primary_query.strip().split()
     if len(words) > 1 and len(results) < 5:
         sub_q = " ".join(words[:2])
         _add_results(search_open_web_images(sub_q, per_page=5), sub_q)
@@ -643,7 +704,6 @@ def search_assets(
             if pexels_key:
                 _add_results(search_pexels_videos(sub_q, pexels_key, orientation, per_page), sub_q)
 
-    # Stage 5: Topic-Anchored fallback
     if not results or len(results) < 3:
         if clean_t:
             _add_results(search_open_web_images(clean_t, per_page=5), clean_t)
@@ -653,30 +713,24 @@ def search_assets(
                 if pexels_key:
                     _add_results(search_pexels_videos(clean_t, pexels_key, orientation, per_page), clean_t)
 
-    # Stage 6: Photorealistic AI image generation fallback
+    quality_results = [r for r in results if r.get("match_score", 0.0) >= min_match_score or r.get("is_ai_generated")]
+    if quality_results:
+        results = quality_results
+
     if not results and allow_ai_fallback:
         t_prefix = f"{main_topic}: " if main_topic else ""
-        prompt_to_use = dalle_prompt or f"Cinematic photorealistic 8k view of {t_prefix}{sentence or query}, historical documentary cinematography, National Geographic style"
+        prompt_to_use = dalle_prompt or f"Cinematic photorealistic 8k view of {t_prefix}{sentence or primary_query}, historical documentary cinematography, National Geographic style"
         ai_asset = generate_ai_image(prompt=prompt_to_use, openai_key=openai_key)
         if ai_asset:
             _add_results([ai_asset], "AI Visual Generation")
 
-    # StudioBrain relevance & quality ranking
     try:
         from studio_brain import StudioBrain
-        results = StudioBrain.rank_and_filter_candidates(results, keyword=query, main_topic=main_topic)
+        results = StudioBrain.rank_and_filter_candidates(results, keyword=primary_query, main_topic=main_topic)
     except Exception as e:
         print(f"StudioBrain ranking fallback: {e}")
 
-    return results
-
-    # Pass results through StudioBrain for self-learning ranking, blacklist pruning & topic relevance scoring
-    try:
-        from studio_brain import StudioBrain
-        results = StudioBrain.rank_and_filter_candidates(results, keyword=query, main_topic=main_topic)
-    except Exception as e:
-        print(f"StudioBrain ranking fallback: {e}")
-
+    results.sort(key=lambda x: (x.get("match_score", 0.0), x.get("_learning_score", 0)), reverse=True)
     return results
 
 def pick_unique_candidate(candidates: List[Dict[str, Any]], used_ids: Set[str]) -> Tuple[int, Optional[Dict[str, Any]]]:

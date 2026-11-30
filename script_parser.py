@@ -352,7 +352,8 @@ def parse_script_to_scenes(
     default_duration: int = 4,
     default_media: str = "invideo_mix",
     speed: float = 1.25,
-    main_topic: str = ""
+    main_topic: str = "",
+    deep_analysis: bool = True,
 ) -> list[dict]:
     """
     Splits script text into numbered scenes with:
@@ -468,6 +469,36 @@ def parse_script_to_scenes(
             "hook_topic": detected_topic,
             "main_topic": detected_topic
         })
+
+    if deep_analysis and scenes:
+        try:
+            from script_intelligence import analyze_documentary_script
+
+            plan = analyze_documentary_script(
+                raw_chunks=[s["text"] for s in scenes],
+                topic=detected_topic,
+                durations=[float(s.get("duration", 4.0)) for s in scenes],
+                translate_fn=translate_to_english_fast,
+            )
+            for sc, spec in zip(scenes, plan.scenes):
+                sc["visual_intent"] = spec.visual_intent
+                sc["subject"] = spec.subject
+                sc["historical_period"] = spec.historical_period
+                sc["environment"] = spec.environment
+                sc["mood"] = spec.mood
+                sc["camera_angle"] = spec.camera_angle
+                sc["shot_type"] = spec.shot_type
+                sc["epistemic_tag"] = spec.epistemic_tag
+                sc["epistemic_reason"] = spec.epistemic_reason
+                sc["retention_beat"] = spec.retention_beat
+                sc["timeline_label"] = spec.timeline_label
+                sc["entities"] = spec.entities
+                sc["search_queries"] = spec.search_queries
+                if spec.search_queries and not sc.get("is_hook"):
+                    # Keep topic anchor while adding rich visual context
+                    sc["contextual_query"] = spec.search_queries[0]
+        except Exception as intel_err:
+            print(f"Script intelligence notice (fallback to standard scenes): {intel_err}")
 
     return scenes
 

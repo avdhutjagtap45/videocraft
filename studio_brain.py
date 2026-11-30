@@ -239,6 +239,8 @@ class StudioBrain:
                 else:
                     learned[a_id]["times_used"] = learned[a_id].get("times_used", 1) + 1
                     learned[a_id]["score"] = learned[a_id].get("score", 1) + 1
+            elif isinstance(asset, dict):
+                continue
 
         brain["total_clips_learned"] = len(learned)
         cls.save_brain()

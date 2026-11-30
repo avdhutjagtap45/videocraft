@@ -433,8 +433,15 @@ def generate_youtube_seo_kit(
 # =====================================================================
 # 3. AUTO 1280x720 HD YOUTUBE THUMBNAIL GENERATOR
 # =====================================================================
-def _get_font(size: int) -> ImageFont.ImageFont:
-    """Loads a bold, high-impact font for YouTube thumbnail text."""
+def _get_font(size: int, text: str = "") -> ImageFont.ImageFont:
+    """Loads a bold, high-impact font with Devanagari/Indic support for YouTube thumbnail text."""
+    try:
+        from video_engine import _get_system_font
+        f = _get_system_font(size, bold=True, impact=True, text=text)
+        if f is not None:
+            return f
+    except Exception:
+        pass
     candidates = ["impact.ttf", "arialbd.ttf", "segoeuib.ttf", "calibrib.ttf", "DejaVuSans-Bold.ttf"]
     for font_name in candidates:
         try:
@@ -512,7 +519,7 @@ def generate_youtube_thumbnail(
 
         # 1. Niche Pill Badge at Top-Left
         badge_text = custom_badge or niche_data.get("badge", "VIRAL FACT")
-        badge_font = _get_font(28)
+        badge_font = _get_font(28, text=badge_text)
         
         bbox_b = draw.textbbox((0, 0), badge_text, font=badge_font)
         bw_b = bbox_b[2] - bbox_b[0]
@@ -536,7 +543,7 @@ def generate_youtube_thumbnail(
         if len(words) > 5:
             clean_hook = " ".join(words[:4])
 
-        hook_font = _get_font(84)
+        hook_font = _get_font(84, text=clean_hook)
         
         # Word wrap if text is long
         lines = []
