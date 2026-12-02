@@ -1,3 +1,5 @@
+import audio_qc
+from tests import test_audio_and_qc
 from typing import Any, Dict, Optional
 import subprocess
 import io
@@ -75,6 +77,7 @@ from ai_script_writer import generate_ai_script, translate_script_free
 from video_engine import (
     download_file,
     create_overlay_image,
+    create_timed_subtitle_overlays,
     create_fallback_slide,
     process_scene_clip,
     merge_clips_to_final_video,
@@ -97,8 +100,10 @@ def safe_process_scene_clip(**kwargs):
     return video_engine.process_scene_clip(**valid_args)
 
 try:
-    from tts_engine import generate_human_voiceover, estimate_speech_duration, get_audio_duration, VOICE_CATALOG, DEFAULT_VOICE
+    from tts_engine import generate_human_voiceover, estimate_speech_duration, get_audio_duration, VOICE_CATALOG, DEFAULT_VOICE, synthesize_paragraph_story_voices
 except ImportError:
+    def synthesize_paragraph_story_voices(*args, **kwargs):
+        return {}
     VOICE_CATALOG = {
         "hi-IN-MadhurNeural": "🇮🇳 Madhur (Hindi Male - Deep & Cinematic Storyteller)",
         "hi-IN-SwaraNeural": "🇮🇳 Swara (Hindi Female - Expressive & Clear Narration)",
@@ -236,7 +241,11 @@ def cleanup_storage_cache(max_age_minutes: float = RETENTION_MINUTES, max_folder
         # Rule 1: Directly purge generated videos, zips, and old temp folders older than 30 minutes
         remaining_items = []
         for item, mtime, sz in items:
-            if item.name in protected_names or (active_job_id and active_job_id in item.name):
+            if (
+                item.name in protected_names
+                or (active_job_id and active_job_id in item.name)
+                or (active_job_id and item.is_dir() and item.name.startswith("job_"))
+            ):
                 remaining_items.append((item, mtime, sz))
                 continue
 
@@ -774,7 +783,12 @@ def safe_search_assets(
     dalle_prompt: str = "",
     main_topic: str = "",
     is_first_3_mins: bool = False,
-    pexels_key: str = ""
+    pexels_key: str = "",
+    search_queries: Optional[list] = None,
+    scene_spec: Optional[Dict[str, Any]] = None,
+    enable_nasa: bool = True,
+    enable_archive: bool = True,
+    **kwargs
 ):
     try:
         return search_assets(
@@ -788,7 +802,12 @@ def safe_search_assets(
             dalle_prompt=dalle_prompt,
             main_topic=main_topic,
             is_first_3_mins=is_first_3_mins,
-            pexels_key=pexels_key
+            pexels_key=pexels_key,
+            search_queries=search_queries,
+            scene_spec=scene_spec,
+            enable_nasa=enable_nasa,
+            enable_archive=enable_archive,
+            **kwargs
         )
     except TypeError:
         return search_assets(query=query, key=key, media_type=media_type, orientation=orientation, per_page=per_page)
@@ -997,8 +1016,12 @@ with st.sidebar:
         )
         transition_mode = st.selectbox(
             "Scene Transitions",
-            options=["none", "fade_dissolve"],
-            format_func=lambda x: "⚡ Instant High-Retention Cut (Fastest)" if x == "none" else "🎬 Smooth Dissolve Crossfade (<=20 scenes)",
+            options=["smooth_cuts", "none", "fade_dissolve"],
+            format_func=lambda x: (
+                "🎞️ Smooth Cinema Cuts (Fast & 20-min Cloud-Safe)"
+                if x == "smooth_cuts"
+                else ("⚡ Instant Hard Cut (Fastest)" if x == "none" else "🎬 Smooth Dissolve Crossfade (Chunked xfade)")
+            ),
             index=0,
         )
         show_epistemic_badges = st.checkbox("Show Timeline / Theory Badges", value=True, help="Adds subtle era & disputed-theory badges on documentary scenes.")
@@ -1329,6 +1352,9 @@ def run_full_auto_video_pipeline(
     pronunciation_glossary: Optional[Dict[str, str]] = None,
     enable_nasa: bool = True,
     enable_archive: bool = True,
+    auto_viral_hook: bool = True,
+    enable_expert_agents: bool = True,
+    custom_voice_path: Optional[str] = None,
     job_id: Optional[str] = None,
     **kwargs
 ):
@@ -1373,17 +1399,41 @@ def run_full_auto_video_pipeline(
         return None
 
     cleanup_storage_cache()
-    job_timestamp = time.strftime('%Y%m%d_%H%M%S')
+    active_job_id = job_id or time.strftime('%Y%m%d_%H%M%S')
+    job_timestamp = active_job_id
     job_dir = DOWNLOADS_DIR / f"job_{job_timestamp}"
     job_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. SCENES
+    from agent_pipeline import (
+        QualitySelfRepairAgent,
+        ScriptDirectorAgent,
+        ViralHookAgent,
+        VisualCuratorAgent,
+    )
+
+    hook_report: Dict[str, Any] = {"enabled": auto_viral_hook, "hook_added": False}
+    effective_script_text = script_text
+
+    # 0. STEP 0 AGENT: VIRAL HOOK STRATEGIST (Cold-Open Hook Discovery & Upgrade)
+    if not existing_scenes and auto_viral_hook:
+        notify(0.03, "⚡ [0/4] Viral Hook Agent scanning script for high-retention cold open...")
+        effective_script_text, hook_report = ViralHookAgent.upgrade_script_with_hook(
+            script_text=script_text,
+            main_topic=main_topic,
+            language=voice_name,
+            enabled=True,
+            use_ai=True,
+        )
+        if hook_report.get("hook_added"):
+            notify(0.04, f"🔥 Viral Hook added at start: \"{hook_report.get('hook_line', '')}\"")
+
+    # 1. SCENES (+ Script Director Expert Agent)
     if existing_scenes:
         scenes = existing_scenes
     else:
-        notify(0.05, "📝 [1/4] Analyzing script into story scenes...")
+        notify(0.06, "📝 [1/4] Analyzing script into story scenes...")
         scenes = parse_script_to_scenes(
-            script_text,
+            effective_script_text,
             default_duration=3.5,
             default_media=media_pref,
             speed=speed_mult,
@@ -1393,12 +1443,19 @@ def run_full_auto_video_pipeline(
         notify(None, "❌ Failed to parse script into scenes.", state="error")
         return None
 
-    active_job_id = job_id or job_timestamp
+    director_summary: Dict[str, Any] = {}
+    if enable_expert_agents and not existing_scenes:
+        scenes, director_summary = ScriptDirectorAgent.review_and_refine_scenes(
+            scenes,
+            main_topic=main_topic,
+            media_pref=media_pref,
+        )
+
     try:
         db.save_scenes_for_job(active_job_id, scenes)
     except Exception:
         pass
-    notify(0.10, f"🧠 [1/4] Script intelligence analyzed {len(scenes)} documentary scenes.", stage="script_analyzed")
+    notify(0.10, f"🧠 [1/4] Script Director Agent prepared {len(scenes)} balanced scenes.", stage="script_analyzed")
 
     # 🧠 Studio Brain: Optimize Scene 1 Opening Hook for maximum retention
     if scenes:
@@ -1430,7 +1487,7 @@ def run_full_auto_video_pipeline(
             m_type_to_search = sc_item.get('media_pref', 'both')
             topic_to_use = sc_item.get('main_topic') or sc_item.get('hook_topic') or main_topic
 
-            # 🎨 100% Custom AI Visuals Mode: Directly generate exact FLUX AI visual per scene!
+            # 🎨 100% Custom AI Visuals Mode: Try FLUX AI first, seamlessly fall back to real stock/archive images if rate-limited
             if m_type_to_search == "ai_flux":
                 prompt_text = sc_item.get('dalle_prompt') or (f"Cinematic photorealistic 8k view of {topic_to_use}: {sc_item['text']}" if topic_to_use else sc_item['text'])
                 ai_asset = generate_ai_image(
@@ -1439,29 +1496,44 @@ def run_full_auto_video_pipeline(
                     width=tw,
                     height=th
                 )
-                return idx, sc_item, ([ai_asset] if ai_asset else [])
+                if ai_asset:
+                    return idx, sc_item, [ai_asset]
+                m_type_to_search = "image"
 
-            res = safe_search_assets(
-                query=sc_item.get('contextual_query') or sc_item['keyword'],
-                key=pb_key,
-                media_type=m_type_to_search,
-                orientation=orient,
-                per_page=15,
-                sentence=sc_item['text'],
-                openai_key=ai_key,
-                dalle_prompt=sc_item.get('dalle_prompt', ''),
-                main_topic=topic_to_use,
-                is_first_3_mins=sc_item.get('is_first_3_mins', False),
-                pexels_key=pexels_key,
-                # pyrefly: ignore[unexpected-keyword]
-                search_queries=sc_item.get('search_queries'),
-                # pyrefly: ignore[unexpected-keyword]
-                scene_spec=sc_item,
-                # pyrefly: ignore[unexpected-keyword]
-                enable_nasa=enable_nasa,
-                # pyrefly: ignore[unexpected-keyword]
-                enable_archive=enable_archive,
-            )
+            if enable_expert_agents:
+                res, _retried = VisualCuratorAgent.curate_scene_assets(
+                    search_fn=safe_search_assets,
+                    sc_item=sc_item,
+                    pb_key=pb_key,
+                    pexels_key=pexels_key,
+                    ai_key=ai_key,
+                    main_topic=topic_to_use,
+                    orient=orient,
+                    enable_nasa=enable_nasa,
+                    enable_archive=enable_archive,
+                )
+            else:
+                res = safe_search_assets(
+                    query=sc_item.get('contextual_query') or sc_item['keyword'],
+                    key=pb_key,
+                    media_type=m_type_to_search,
+                    orientation=orient,
+                    per_page=15,
+                    sentence=sc_item['text'],
+                    openai_key=ai_key,
+                    dalle_prompt=sc_item.get('dalle_prompt', ''),
+                    main_topic=topic_to_use,
+                    is_first_3_mins=sc_item.get('is_first_3_mins', False),
+                    pexels_key=pexels_key,
+                    # pyrefly: ignore[unexpected-keyword]
+                    search_queries=sc_item.get('search_queries'),
+                    # pyrefly: ignore[unexpected-keyword]
+                    scene_spec=sc_item,
+                    # pyrefly: ignore[unexpected-keyword]
+                    enable_nasa=enable_nasa,
+                    # pyrefly: ignore[unexpected-keyword]
+                    enable_archive=enable_archive,
+                )
             if not res and m_type_to_search not in ["both", "video"]:
                 res = safe_search_assets(
                     query=sc_item['keyword'],
@@ -1508,9 +1580,24 @@ def run_full_auto_video_pipeline(
                     return None
                 try:
                     completed_results.append(fut.result())
-                except Exception:
+                except Exception as search_err:
                     orig_idx = futures[fut]
-                    completed_results.append((orig_idx, scenes[orig_idx], []))
+                    print(f"Search worker error for scene {orig_idx + 1}: {search_err}")
+                    fallback_sc = scenes[orig_idx]
+                    fallback_res = []
+                    try:
+                        fallback_res = search_assets(
+                            query=fallback_sc.get('keyword') or main_topic or 'documentary',
+                            key=pb_key,
+                            media_type=fallback_sc.get('media_pref', 'both'),
+                            orientation=orient,
+                            per_page=10,
+                            main_topic=main_topic,
+                            pexels_key=pexels_key,
+                        )
+                    except Exception:
+                        pass
+                    completed_results.append((orig_idx, fallback_sc, fallback_res))
                 done_count += 1
                 notify(0.15 + (done_count / total_s) * 0.15, f"🔍 Finding visual assets ({done_count}/{total_s})...")
 
@@ -1537,8 +1624,33 @@ def run_full_auto_video_pipeline(
     total_scenes = len(scenes)
     notify(0.32, "🔍 Visual assets scored & deduplicated.", stage="assets_discovered")
 
-    # 3. PHASE 1: PRE-FETCH (Media + Voiceover + Overlays + Hashing)
-    notify(0.35, "🎙️ [3/4] Synthesizing human voice narration & downloading visuals...")
+    # 3. PHASE 1: PRE-FETCH (Media + Story-Flow Voiceover + Overlays + Hashing)
+    notify(0.35, "🎙️ [3/4] Synthesizing natural storytelling voice & visuals...")
+
+    has_custom_voice_file = bool(custom_voice_path and Path(custom_voice_path).exists() and Path(custom_voice_path).stat().st_size > 1000)
+    if has_custom_voice_file:
+        # Proportionally map scene durations to user's own real recorded voiceover
+        cust_total_dur = max(float(total_scenes * 2.0), get_audio_duration(Path(custom_voice_path)))
+        word_counts = [max(3, len((s.get("text") or "").split())) for s in scenes]
+        total_wc = max(1, sum(word_counts))
+        for sc_u, wc in zip(scenes, word_counts):
+            sc_u["duration"] = round(max(1.8, cust_total_dur * (wc / total_wc)), 2)
+
+    pre_synthesized_voices: Dict[str, Any] = {}
+    if do_voice and not has_custom_voice_file:
+        try:
+            pre_synthesized_voices = synthesize_paragraph_story_voices(
+                scenes=scenes,
+                output_dir=job_dir,
+                voice=voice_name,
+                rate=tts_rate,
+                elevenlabs_key=eleven_key,
+                openai_key=ai_key,
+                pronunciation_glossary=pronunciation_glossary,
+                group_size=3,
+            )
+        except Exception as para_err:
+            print(f"Paragraph TTS notice (using per-scene fallback): {para_err}")
 
     from visual_matcher import compute_dhash, compute_sha256
     from documentary_graphics import create_document_highlight_card, create_timeline_card
@@ -1575,7 +1687,50 @@ def run_full_auto_video_pipeline(
                 chosen_asset = cand
                 break
 
-        # Fallback Tier 1: AI visual
+        # Fallback Tier 1: Broad Real Media Recovery (prevents fallback text slides when stock/archive media exists)
+        if not raw_path or not raw_path.exists():
+            broad_queries = []
+            if sc.get("subject"):
+                broad_queries.append(str(sc.get("subject")).strip())
+            if main_topic and main_topic.lower() not in ("cinematic documentary", "youtube_video", "untitled"):
+                broad_queries.append(main_topic.strip())
+            if sc.get("keyword"):
+                broad_queries.append(str(sc.get("keyword")).strip())
+
+            for bq in broad_queries[:2]:
+                if not bq:
+                    continue
+                try:
+                    broad_cands = safe_search_assets(
+                        query=bq,
+                        key=pb_key,
+                        media_type="both",
+                        orientation=orient,
+                        per_page=8,
+                        sentence=sc.get("text", ""),
+                        openai_key=ai_key,
+                        main_topic=main_topic,
+                        pexels_key=pexels_key,
+                        allow_ai_fallback=False,
+                        min_match_score=0.05,
+                    )
+                    for b_idx, b_cand in enumerate(broad_cands[:4]):
+                        b_ext = ".jpg" if b_cand.get("type") == "image" else ".mp4"
+                        b_path = job_dir / f"raw_{sc_no}_broad_{b_idx}{b_ext}"
+                        for url_key in ("download", "fallback_download"):
+                            u = b_cand.get(url_key, "")
+                            if u and download_file(u, b_path) and b_path.exists() and b_path.stat().st_size > 1000:
+                                raw_path = b_path
+                                chosen_asset = b_cand
+                                break
+                        if raw_path and raw_path.exists():
+                            break
+                except Exception:
+                    pass
+                if raw_path and raw_path.exists():
+                    break
+
+        # Fallback Tier 2: AI visual
         if not raw_path or not raw_path.exists():
             ai_path = job_dir / f"raw_{sc_no}_ai_fallback.jpg"
             prompt = sc.get('dalle_prompt') or f"{sc.get('keyword', '')} {sc.get('scenario', '')} {sc.get('text', '')}".strip()
@@ -1638,65 +1793,99 @@ def run_full_auto_video_pipeline(
         except Exception:
             pass
 
-        # Synthesize natural human speech voiceover audio
+        # Synthesize natural human speech voiceover audio (paragraph context first, beat-aware fallback)
         audio_path = None
-        if do_voice and sc.get('text', '').strip():
-            voice_file = job_dir / f"voice_{sc_no}.mp3"
-            voice_dur = generate_human_voiceover(
-                sc['text'],
-                voice_file,
-                voice=voice_name,
-                rate=tts_rate,
-                elevenlabs_key=eleven_key,
-                openai_key=ai_key,
-                pronunciation_glossary=pronunciation_glossary,
-            )
-            if not (voice_dur and voice_file.exists() and voice_file.stat().st_size > 500):
-                has_devanagari = any('\u0900' <= ch <= '\u097f' for ch in sc['text'])
-                if "mr-IN" in voice_name or (has_devanagari and "mr-IN" in DEFAULT_VOICE):
-                    backup_voice = "mr-IN-ManoharNeural"
-                elif "hi-IN" in voice_name or has_devanagari:
-                    backup_voice = "hi-IN-MadhurNeural"
-                else:
-                    backup_voice = "en-US-ChristopherNeural"
+        if do_voice and not has_custom_voice_file and sc.get('text', '').strip():
+            if sc_no in pre_synthesized_voices:
+                p_vfile, p_vdur = pre_synthesized_voices[sc_no]
+                if p_vfile and Path(p_vfile).exists() and Path(p_vfile).stat().st_size > 500:
+                    audio_path = Path(p_vfile)
+                    scene_dur = round(max(1.8, float(p_vdur) + p_buffer), 2)
+
+            if audio_path is None:
+                voice_file = job_dir / f"voice_{sc_no}.mp3"
                 voice_dur = generate_human_voiceover(
                     sc['text'],
                     voice_file,
-                    voice=backup_voice,
+                    voice=voice_name,
                     rate=tts_rate,
                     elevenlabs_key=eleven_key,
                     openai_key=ai_key,
                     pronunciation_glossary=pronunciation_glossary,
+                    retention_beat=sc.get("retention_beat", ""),
+                    epistemic_tag=sc.get("epistemic_tag", ""),
                 )
+                if not (voice_dur and voice_file.exists() and voice_file.stat().st_size > 500):
+                    has_devanagari = any('\u0900' <= ch <= '\u097f' for ch in sc['text'])
+                    if "mr-IN" in voice_name or (has_devanagari and "mr-IN" in DEFAULT_VOICE):
+                        backup_voice = "mr-IN-ManoharNeural"
+                    elif "hi-IN" in voice_name or has_devanagari:
+                        backup_voice = "hi-IN-MadhurNeural"
+                    else:
+                        backup_voice = "en-US-SteffanNeural"
+                    voice_dur = generate_human_voiceover(
+                        sc['text'],
+                        voice_file,
+                        voice=backup_voice,
+                        rate=tts_rate,
+                        elevenlabs_key=eleven_key,
+                        openai_key=ai_key,
+                        pronunciation_glossary=pronunciation_glossary,
+                        retention_beat=sc.get("retention_beat", ""),
+                        epistemic_tag=sc.get("epistemic_tag", ""),
+                    )
 
-            if voice_dur and voice_file.exists() and voice_file.stat().st_size > 500:
-                audio_path = voice_file
-                scene_dur = round(max(1.8, voice_dur + p_buffer), 2)
-            else:
-                scene_dur = round(float(sc.get('duration', estimate_speech_duration(sc['text'], speed=speed_mult))), 2)
+                if voice_dur and voice_file.exists() and voice_file.stat().st_size > 500:
+                    audio_path = voice_file
+                    scene_dur = round(max(1.8, voice_dur + p_buffer), 2)
+                else:
+                    scene_dur = round(float(sc.get('duration', estimate_speech_duration(sc['text'], speed=speed_mult))), 2)
         else:
             scene_dur = round(float(sc.get('duration', estimate_speech_duration(sc['text'], speed=speed_mult))), 2)
 
-        # Generate visual overlay image
+        # Generate visual overlay image (timed 4-6 word phrase chunks for long sentences, single clean card for short ones)
         overlay_path = None
+        timed_overlays = []
         if b_badge or b_subs or show_epistemic_badges:
-            overlay_path = job_dir / f"overlay_{sc_no}.png"
-            create_overlay_image(
-                width=tw,
-                height=th,
-                scene_no=sc_no,
-                output_png=overlay_path,
-                scene_text=sc['text'] if b_subs else None,
-                show_badge=b_badge,
-                badge_style=b_style,
-                badge_position=b_pos,
-                show_subtitle=b_subs,
-                subtitle_style=sub_style,
-                epistemic_tag=sc.get("epistemic_tag", "") if show_epistemic_badges else "",
-                timeline_label=sc.get("timeline_label", "") if show_epistemic_badges else "",
-                subtitle_position=sub_pos,
-                subtitle_scale=sub_scale,
-            )
+            if b_subs:
+                base_ov, timed_list = create_timed_subtitle_overlays(
+                    width=tw,
+                    height=th,
+                    scene_no=sc_no,
+                    output_dir=job_dir,
+                    scene_text=sc['text'],
+                    duration=scene_dur,
+                    show_badge=b_badge,
+                    badge_style=b_style,
+                    badge_position=b_pos,
+                    subtitle_style=sub_style,
+                    epistemic_tag=sc.get("epistemic_tag", "") if show_epistemic_badges else "",
+                    timeline_label=sc.get("timeline_label", "") if show_epistemic_badges else "",
+                    subtitle_position=sub_pos,
+                    subtitle_scale=sub_scale,
+                )
+                if timed_list:
+                    overlay_path = base_ov
+                    timed_overlays = timed_list
+
+            if not timed_overlays:
+                overlay_path = job_dir / f"overlay_{sc_no}.png"
+                create_overlay_image(
+                    width=tw,
+                    height=th,
+                    scene_no=sc_no,
+                    output_png=overlay_path,
+                    scene_text=sc['text'] if b_subs else None,
+                    show_badge=b_badge,
+                    badge_style=b_style,
+                    badge_position=b_pos,
+                    show_subtitle=b_subs,
+                    subtitle_style=sub_style,
+                    epistemic_tag=sc.get("epistemic_tag", "") if show_epistemic_badges else "",
+                    timeline_label=sc.get("timeline_label", "") if show_epistemic_badges else "",
+                    subtitle_position=sub_pos,
+                    subtitle_scale=sub_scale,
+                )
 
         return {
             "index": i,
@@ -1707,6 +1896,7 @@ def run_full_auto_video_pipeline(
             "audio_path": audio_path,
             "scene_dur": scene_dur,
             "overlay_path": overlay_path,
+            "timed_overlays": timed_overlays,
             "chosen_asset": chosen_asset,
             "dhash": asset_dhash,
         }
@@ -1729,6 +1919,23 @@ def run_full_auto_video_pipeline(
             notify(0.35 + (done_prep / total_scenes) * 0.25, f"🎙️ Synthesizing voice & visuals ({done_prep}/{total_scenes})...")
 
     prep_results.sort(key=lambda x: x["index"])
+
+    repair_summary: Dict[str, Any] = {"repaired_duplicates": 0, "repaired_fallbacks": 0}
+    if enable_expert_agents:
+        prep_results, repair_summary = QualitySelfRepairAgent.repair_before_encode(
+            prep_results=prep_results,
+            scene_assets_dict=scene_assets_dict,
+            download_fn=download_file,
+            sha_fn=compute_sha256,
+            dhash_fn=compute_dhash,
+            job_dir=job_dir,
+        )
+        if repair_summary.get("repaired_duplicates") or repair_summary.get("repaired_fallbacks"):
+            notify(
+                0.60,
+                f"🛡️ Quality Self-Repair Agent fixed {repair_summary['repaired_duplicates']} duplicates & {repair_summary['repaired_fallbacks']} fallbacks before encode."
+            )
+
     numbered_assets_for_zip = []
     for pr in prep_results:
         # Collect voiceover narration audio, subtitle overlays, and AI visual cards
@@ -1754,6 +1961,7 @@ def run_full_auto_video_pipeline(
         audio_path = prep_data["audio_path"]
         scene_dur = prep_data["scene_dur"]
         overlay_path = prep_data["overlay_path"]
+        timed_overlays = prep_data.get("timed_overlays") or []
         clip_path = job_dir / f"{sc_no}_scene.mp4"
 
         ok = safe_process_scene_clip(
@@ -1771,6 +1979,9 @@ def run_full_auto_video_pipeline(
             color_grade_preset=color_grade_preset,
             sfx_vol=sfx_vol,
             long_video_mode=is_long_video,
+            timed_overlays=timed_overlays,
+            shot_type=sc.get("shot_type", ""),
+            smooth_cuts=(transition_mode == "smooth_cuts"),
         )
 
         if not ok or not clip_path.exists() or clip_path.stat().st_size == 0:
@@ -1797,11 +2008,15 @@ def run_full_auto_video_pipeline(
                 color_grade_preset=color_grade_preset,
                 sfx_vol=sfx_vol,
                 long_video_mode=is_long_video,
+                timed_overlays=timed_overlays,
+                shot_type=sc.get("shot_type", ""),
+                smooth_cuts=(transition_mode == "smooth_cuts"),
             )
 
         # Free raw/intermediate files immediately after scene clip is encoded (crucial for 50-min Cloud renders)
         if ok and clip_path.exists() and clip_path.stat().st_size > 0:
-            for tmp_p in (raw_path, overlay_path, audio_path):
+            timed_paths = [tp for tp, _, _ in timed_overlays]
+            for tmp_p in (raw_path, overlay_path, audio_path, *timed_paths):
                 try:
                     if tmp_p and Path(tmp_p).exists() and job_dir.resolve() in Path(tmp_p).resolve().parents:
                         Path(tmp_p).unlink(missing_ok=True)
@@ -1844,6 +2059,35 @@ def run_full_auto_video_pipeline(
     if not merge_ok or not raw_merged_file.exists() or raw_merged_file.stat().st_size == 0:
         notify(None, "❌ Error: Failed to merge scene clips into final video.", state="error")
         return None
+
+    # If user uploaded their own recorded real human voiceover, mux it cleanly onto raw_merged_file
+    if has_custom_voice_file:
+        try:
+            muxed_voice_video = job_dir / f"scenes_custom_voice_{job_timestamp}.mp4"
+            ff_bin = get_ffmpeg_path()
+            cmd_cv = [
+                ff_bin, "-y",
+                "-i", str(raw_merged_file),
+                "-i", str(custom_voice_path),
+                "-filter_complex", "[1:a]highpass=f=80,alimiter=limit=0.92,aformat=channel_layouts=stereo:sample_rates=44100[cv_a]",
+                "-map", "0:v",
+                "-map", "[cv_a]",
+                "-c:v", "copy",
+                "-c:a", "aac", "-b:a", "192k",
+                "-shortest",
+                "-movflags", "+faststart",
+                str(muxed_voice_video),
+            ]
+            r_cv = subprocess.run(cmd_cv, capture_output=True, text=True, timeout=300)
+            if r_cv.returncode == 0 and muxed_voice_video.exists() and muxed_voice_video.stat().st_size > 0:
+                muxed_voice_video.replace(raw_merged_file)
+        except Exception as cv_err:
+            print(f"Custom voice mux notice: {cv_err}")
+        finally:
+            try:
+                Path(custom_voice_path).unlink(missing_ok=True)
+            except Exception:
+                pass
 
     # Calculate total clips size; for long 30-50 min videos, free scene clips before BGM mix to prevent 2x-3x disk spike
     total_clips_mb = sum(p.stat().st_size for p in processed_clips if p.exists()) / (1024 * 1024)
@@ -1946,7 +2190,7 @@ def run_full_auto_video_pipeline(
     active_top = main_topic or (scenes[0].get('keyword') if scenes else "YouTube Video")
     seo_kit = generate_youtube_seo_kit(
         topic=active_top,
-        script_text=script_text,
+        script_text=effective_script_text,
         scenes=scenes,
         niche_key=niche_k
     )
@@ -1966,6 +2210,15 @@ def run_full_auto_video_pipeline(
     except Exception as learn_err:
         print(f"StudioBrain learning record notice: {learn_err}")
 
+    # Stamp final completion mtime ONLY right when video + ZIP are 100% finished
+    # so the 30-minute auto-delete timer starts strictly AFTER completion!
+    for done_f in (final_merged_file, zip_file if zip_created else None):
+        if done_f and Path(done_f).exists():
+            try:
+                os.utime(done_f, None)
+            except Exception:
+                pass
+
     notify(1.0, "🎉 Video generation complete!", state="success", stage="completed")
 
     return {
@@ -1976,6 +2229,11 @@ def run_full_auto_video_pipeline(
         "scene_assets": scene_assets_dict,
         "selected_assets": selected_assets_dict,
         "qc_report": qc_report,
+        "hook_report": hook_report,
+        "agent_summary": {
+            "director": director_summary,
+            "repair": repair_summary,
+        },
         "job_id": active_job_id,
     }
 
@@ -2025,6 +2283,8 @@ with tab1:
                 st.session_state.scene_assets = res.get("scene_assets")
                 st.session_state.selected_assets = res.get("selected_assets")
                 st.session_state.qc_report = res.get("qc_report")
+                st.session_state.hook_report = res.get("hook_report")
+                st.session_state.agent_summary = res.get("agent_summary")
                 st.session_state.last_job_id = res.get("job_id") or bg_job.get("job_id")
                 if bg_job.get("topic"):
                     st.session_state.custom_main_topic = bg_job.get("topic")
@@ -2056,51 +2316,63 @@ with tab1:
                     BackgroundRenderManager.clear_job()
                     st.rerun()
             else:
-                pct = float(bg_job.get("progress", 0.05))
-                status_txt = bg_job.get("status_text", "Processing video in background...")
-                elapsed_sec = int(time.time() - bg_job.get("started_at", time.time()))
-                e_mins, e_secs = divmod(elapsed_sec, 60)
-                job_topic = bg_job.get("topic", "YouTube Video")
+                import html as _html_esc
 
-                st.markdown(f"""
-                <div style="background: linear-gradient(135deg, #0F172A 0%, #1E1B4B 100%); border: 2px solid #6366F1; border-radius: 16px; padding: 22px 24px; margin-bottom: 24px; box-shadow: 0 10px 25px -5px rgba(99, 102, 241, 0.25);">
-                    <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom: 12px; flex-wrap:wrap; gap:10px;">
-                        <div style="display:flex; align-items:center; gap:12px;">
-                            <span style="font-size: 1.6rem;">⚡</span>
-                            <div>
-                                <div style="font-weight: 800; color: #FFFFFF; font-size: 1.12rem; letter-spacing: -0.01em;">
-                                    Background Rendering Active: <span style="color:#A5B4FC;">{job_topic}</span>
-                                </div>
-                                <div style="font-size: 0.82rem; color: #94A3B8; margin-top:2px;">
-                                    🛡️ <b>Phone Screen Off / Minimize Safe:</b> Running on Windows background OS thread with sleep prevention.
+                def _draw_live_bg_panel():
+                    cur_job = BackgroundRenderManager.get_job()
+                    if not cur_job or cur_job.get("status") != "running" or not BackgroundRenderManager.is_running():
+                        st.rerun()
+                        return
+
+                    pct = float(cur_job.get("progress", 0.05))
+                    status_txt = _html_esc.escape(str(cur_job.get("status_text", "Processing video in background...")))
+                    elapsed_sec = int(time.time() - cur_job.get("started_at", time.time()))
+                    e_mins, e_secs = divmod(max(0, elapsed_sec), 60)
+                    job_topic = _html_esc.escape(str(cur_job.get("topic", "YouTube Video")))
+
+                    st.markdown(f"""
+                    <div style="background: linear-gradient(135deg, #0F172A 0%, #1E1B4B 100%); border: 2px solid #6366F1; border-radius: 16px; padding: 22px 24px; margin-bottom: 16px; box-shadow: 0 10px 25px -5px rgba(99, 102, 241, 0.25);">
+                        <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom: 12px; flex-wrap:wrap; gap:10px;">
+                            <div style="display:flex; align-items:center; gap:12px;">
+                                <span style="font-size: 1.6rem;">⚡</span>
+                                <div>
+                                    <div style="font-weight: 800; color: #FFFFFF; font-size: 1.12rem; letter-spacing: -0.01em;">
+                                        Background Rendering Active: <span style="color:#A5B4FC;">{job_topic}</span>
+                                    </div>
+                                    <div style="font-size: 0.82rem; color: #94A3B8; margin-top:2px;">
+                                        🛡️ <b>Phone Screen Off / Minimize Safe:</b> Running on background OS thread with sleep prevention.
+                                    </div>
                                 </div>
                             </div>
+                            <div>
+                                <span style="background: rgba(99, 102, 241, 0.25); border: 1px solid #818CF8; color: #C7D2FE; font-weight: 700; font-size: 0.85rem; padding: 4px 14px; border-radius: 999px;">
+                                    ⏱️ {e_mins:02d}:{e_secs:02d} elapsed
+                                </span>
+                            </div>
                         </div>
-                        <div>
-                            <span style="background: rgba(99, 102, 241, 0.25); border: 1px solid #818CF8; color: #C7D2FE; font-weight: 700; font-size: 0.85rem; padding: 4px 14px; border-radius: 999px;">
-                                ⏱️ {e_mins:02d}:{e_secs:02d} elapsed
-                            </span>
+                        <div style="background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.14); border-radius: 10px; padding: 12px 16px; color: #E0E7FF; font-size: 0.92rem; font-weight: 600; margin: 14px 0 6px 0;">
+                            {status_txt}
                         </div>
                     </div>
-                    <div style="background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1); border-radius: 10px; padding: 12px 16px; color: #E0E7FF; font-size: 0.92rem; font-weight: 600; margin: 14px 0 12px 0;">
-                        {status_txt}
-                    </div>
-                </div>
-                """, unsafe_allow_html=True)
+                    """, unsafe_allow_html=True)
 
-                st.progress(pct)
+                    st.progress(min(1.0, max(0.0, pct)))
 
-                col_b_msg, col_b_btn = st.columns([3.5, 1.5])
-                with col_b_msg:
-                    st.caption("📱 <i>Tip: You can safely lock your phone, switch to other apps, or close this browser tab. Come back anytime to see your video!</i>", unsafe_allow_html=True)
-                with col_b_btn:
-                    if st.button("⏹️ Cancel Render", key="btn_bg_cancel_render", type="secondary", use_container_width=True):
-                        BackgroundRenderManager.cancel_job()
-                        st.toast("Cancellation requested...", icon="⏹️")
+                    col_b_msg, col_b_btn = st.columns([3.5, 1.5])
+                    with col_b_msg:
+                        st.caption("📱 Tip: Keep this browser tab open on Streamlit Cloud. Progress updates smoothly every 2 seconds without freezing the page.")
+                    with col_b_btn:
+                        if st.button("⏹️ Cancel Render", key="btn_bg_cancel_render", type="secondary", use_container_width=True):
+                            BackgroundRenderManager.cancel_job()
+                            st.toast("Cancellation requested...", icon="⏹️")
+                            st.rerun()
+
+                if hasattr(st, "fragment"):
+                    st.fragment(run_every=2)(_draw_live_bg_panel)()
+                else:
+                    _draw_live_bg_panel()
+                    if st.button("🔄 Refresh Render Progress", key="btn_manual_refresh_prog"):
                         st.rerun()
-
-                time.sleep(2.0)
-                st.rerun()
 
     # Mobile Connection Auto-Recovery: Restore most recently generated video only within 30-min retention window
     if st.session_state.get("merged_video"):
@@ -2398,7 +2670,10 @@ YOUTUBE STUDIO UPLOAD KIT: {active_topic_raw}
         if "pending_video_title" in st.session_state:
             st.session_state["input_main_video_topic"] = st.session_state.pop("pending_video_title")
 
-        initial_title = st.session_state.get("input_main_video_topic") or st.session_state.get("custom_main_topic", "")
+        raw_custom_topic = st.session_state.get("custom_main_topic", "")
+        if str(raw_custom_topic).strip().lower() in {"cinematic documentary", "youtube_video", "youtube video", "untitled", "video", "asset", "project"}:
+            raw_custom_topic = ""
+        initial_title = st.session_state.get("input_main_video_topic") or raw_custom_topic
 
 
         col_title_l, col_title_r = st.columns([4, 1])
@@ -2598,23 +2873,32 @@ YOUTUBE STUDIO UPLOAD KIT: {active_topic_raw}
         line_count = len([line.strip() for line in curr_script_preview.split('\n') if line.strip()])
         char_count = len(curr_script_preview)
 
-        # Determine effective main topic: User-entered title takes 100% precedence
+        # Determine effective main topic: User-entered title takes 100% precedence;
+        # otherwise dynamically detect from the CURRENT script content.
         main_topic_input = (user_title_val or "").strip()
-        generic_placeholders = {"youtube_video", "youtube video", "untitled", "video", "asset", "project", ""}
-        if not main_topic_input or main_topic_input.lower() in generic_placeholders:
-            main_topic_input = st.session_state.get("custom_main_topic", "")
-        if (not main_topic_input or main_topic_input.lower() in generic_placeholders) and script_input.strip():
+        generic_placeholders = {"youtube_video", "youtube video", "untitled", "video", "asset", "project", "cinematic documentary", "cinematic", ""}
+        if main_topic_input.lower() in generic_placeholders:
+            main_topic_input = ""
+        if not main_topic_input and script_input.strip():
+            try:
+                from script_parser import detect_script_main_topic
+                detected = detect_script_main_topic(script_input)
+                if detected and detected.lower() not in generic_placeholders:
+                    main_topic_input = detected
+            except Exception:
+                pass
+        if not main_topic_input:
+            stored_topic = (st.session_state.get("custom_main_topic", "") or "").strip()
+            if stored_topic.lower() not in generic_placeholders:
+                main_topic_input = stored_topic
+        if not main_topic_input and script_input.strip():
             first_lines = [l.strip() for l in script_input.split('\n') if l.strip()]
             if first_lines:
                 cand = re.sub(r'^[0-9\.\-\:\#\*\s]+', '', first_lines[0])[:60].strip()
                 if cand and cand.lower() not in generic_placeholders:
                     main_topic_input = cand
-        if not main_topic_input or main_topic_input.lower() in generic_placeholders:
-            try:
-                from script_parser import detect_script_main_topic
-                main_topic_input = detect_script_main_topic(script_input)
-            except Exception:
-                main_topic_input = "Cinematic Documentary"
+        if not main_topic_input:
+            main_topic_input = "Cinematic Documentary"
 
         st.session_state.custom_main_topic = main_topic_input
         st.session_state.current_topic = main_topic_input
@@ -2653,6 +2937,10 @@ YOUTUBE STUDIO UPLOAD KIT: {active_topic_raw}
                     index=idx_v
                 )
                 st.session_state.selected_voice = selected_voice
+                if selected_voice.startswith("elevenlabs_") and not (elevenlabs_key or os.environ.get("ELEVENLABS_API_KEY", "")).strip():
+                    st.caption("🔑 ElevenLabs key नाही — मोफत Neural Storyteller वापरला जाईल.")
+                elif selected_voice.startswith("openai_") and not (openai_key or os.environ.get("OPENAI_API_KEY", "")).strip().startswith("sk-"):
+                    st.caption("🔑 OpenAI key नाही — मोफत Neural Storyteller वापरला जाईल.")
             with col_v_btn:
                 st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
                 if st.button("▶️", help="Preview sample voice", key="btn_quick_voice_play"):
@@ -2665,10 +2953,17 @@ YOUTUBE STUDIO UPLOAD KIT: {active_topic_raw}
                         elif "en-IN" in selected_voice:
                             p_txt = "Hello creators. This Hinglish voiceover is ready for your YouTube video."
                         else:
-                            p_txt = "Welcome to VideoCraft Studio. Voice narration is ready."
-                        generate_human_voiceover(p_txt, sample_file, voice=selected_voice)
+                            p_txt = "From 1939 to 1945, one turning point changed human history forever."
+                        generate_human_voiceover(p_txt, sample_file, voice=selected_voice, elevenlabs_key=elevenlabs_key, openai_key=openai_key, retention_beat="hook")
                     if sample_file.exists():
                         st.audio(str(sample_file), format="audio/mp3", autoplay=True)
+            with st.expander("🎤 Own Real Voice Upload (Optional)", expanded=False):
+                custom_voice_file = st.file_uploader(
+                    "Upload recorded voiceover (.mp3 / .wav)",
+                    type=["mp3", "wav", "m4a"],
+                    key="uploader_custom_voice",
+                    help="100% real human voice: upload your own recording and scenes will auto-sync proportionally across your audio."
+                )
 
         with col_c2:
             idx_ratio = 0
@@ -2708,7 +3003,8 @@ YOUTUBE STUDIO UPLOAD KIT: {active_topic_raw}
                     "video": "🎥 100% Videos Only",
                     "image": "📸 100% Photos Only"
                 }.get(x, x),
-                index=0
+                index=2,
+                key="sel_footage_mix"
             )
 
         # Row 3: Subtitle Style, Position, Size & Live Normal-Screen Preview (Before Video Creation)
@@ -2893,6 +3189,23 @@ YOUTUBE STUDIO UPLOAD KIT: {active_topic_raw}
                 """)
 
 
+        # Row 4b: Autonomous Expert Agent Toggles (Step 0 Viral Hook + Per-Step Quality Agents)
+        col_ag1, col_ag2 = st.columns(2)
+        with col_ag1:
+            auto_viral_hook = st.checkbox(
+                "⚡ Step 0: Auto Viral Hook at Start",
+                value=True,
+                key="chk_auto_viral_hook",
+                help="If your script opens with a weak greeting (e.g. 'Hello everyone'), automatically crafts & adds a script-grounded 3-5s cold-open Viral Hook at Scene 1."
+            )
+        with col_ag2:
+            enable_expert_agents = st.checkbox(
+                "🤖 Expert Self-Check Agents per Step",
+                value=True,
+                key="chk_expert_agents",
+                help="Each stage reviews its own output and auto-retries weak search scores, duplicates, or fallback cards before encoding."
+            )
+
         # Row 5: Action Buttons
         col_act1, col_act2, col_act3 = st.columns([2.5, 1.8, 1.2])
         with col_act1:
@@ -2999,6 +3312,17 @@ YOUTUBE STUDIO UPLOAD KIT: {active_topic_raw}
                 except Exception as bgm_e:
                     print(f"Error saving custom BGM: {bgm_e}")
 
+            custom_voice_saved_path = None
+            if custom_voice_file is not None:
+                try:
+                    v_ext = Path(custom_voice_file.name).suffix or ".mp3"
+                    c_v_dest = DOWNLOADS_DIR / f"upload_voice_{int(time.time())}{v_ext}"
+                    with open(c_v_dest, "wb") as f_cv:
+                        f_cv.write(custom_voice_file.getvalue())
+                    custom_voice_saved_path = str(c_v_dest)
+                except Exception as cv_up_e:
+                    print(f"Error saving custom voiceover: {cv_up_e}")
+
             # Pass any custom director re-rolled visual assets
             existing_custom_assets = {}
             if st.session_state.get("director_custom_assets"):
@@ -3051,6 +3375,9 @@ YOUTUBE STUDIO UPLOAD KIT: {active_topic_raw}
                 "pronunciation_glossary": audio_qc.parse_pronunciation_glossary(pronunciation_glossary_raw) if "audio_qc" in globals() else __import__("audio_qc").parse_pronunciation_glossary(pronunciation_glossary_raw),
                 "enable_nasa": enable_nasa,
                 "enable_archive": enable_archive,
+                "auto_viral_hook": auto_viral_hook,
+                "enable_expert_agents": enable_expert_agents,
+                "custom_voice_path": custom_voice_saved_path,
                 "existing_selected_assets": existing_custom_assets if existing_custom_assets else None,
             }
             st.session_state.active_script_content = script_input

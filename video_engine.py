@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple
 import requests
 import imageio_ffmpeg
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 BGM_DIR = Path(__file__).parent / "bgm"
 BGM_DIR.mkdir(parents=True, exist_ok=True)
@@ -97,20 +97,20 @@ def get_best_video_encoder() -> Tuple[str, List[str], str]:
 
 COLOR_GRADE_CATALOG: Dict[str, Dict[str, str]] = {
     "cinematic_standard": {
-        "name": "🎬 Cinematic Documentary (Balanced Pop)",
-        "filter": "eq=contrast=1.08:saturation=1.12",
+        "name": "🎬 Cinematic Documentary (Balanced Pop + Vignette)",
+        "filter": "eq=contrast=1.08:saturation=1.12,vignette=angle=PI/6",
     },
     "ancient_gold": {
         "name": "🏛️ Ancient History (Warm Gold & Rich Contrast)",
-        "filter": "eq=contrast=1.10:saturation=1.16:gamma_r=1.04:gamma_b=0.95",
+        "filter": "eq=contrast=1.10:saturation=1.16:gamma_r=1.04:gamma_b=0.95,vignette=angle=PI/5.5",
     },
     "dark_noir": {
         "name": "🕵️ Dark Mystery Noir (Moody Slate Contrast)",
-        "filter": "eq=contrast=1.14:brightness=-0.03:saturation=0.84",
+        "filter": "eq=contrast=1.14:brightness=-0.03:saturation=0.84,vignette=angle=PI/5",
     },
     "cosmic_deep": {
         "name": "🌌 Cosmic Deep Space (Rich Blues & Highlights)",
-        "filter": "eq=contrast=1.12:saturation=1.18:gamma_b=1.05",
+        "filter": "eq=contrast=1.12:saturation=1.18:gamma_b=1.05,vignette=angle=PI/6",
     },
     "clean_broadcast": {
         "name": "📺 Clean Broadcast (Natural Neutral)",
@@ -141,13 +141,15 @@ AMBIENT_CATALOG: Dict[str, Dict[str, Any]] = {
     }
 }
 
-def _ensure_sfx_assets() -> Tuple[Path, Path]:
-    """Guarantees studio-grade Hook Boom and Transition Whoosh SFX exist in the bgm directory."""
+def _ensure_all_sfx_assets() -> Dict[str, Path]:
+    """Guarantees Hook Boom, Whoosh, Archival Paper Flip, and Timeline Tick SFX exist in bgm/."""
     whoosh_path = BGM_DIR / "whoosh.mp3"
     boom_path = BGM_DIR / "hook_boom.mp3"
+    tick_path = BGM_DIR / "doc_tick.mp3"
+    paper_path = BGM_DIR / "paper_flip.mp3"
     ffmpeg = get_ffmpeg_path()
 
-    # 1. Transition Whoosh: High-speed cinematic air swoosh on scene cuts
+    # 1. Transition Whoosh
     if not whoosh_path.exists() or whoosh_path.stat().st_size == 0:
         try:
             subprocess.run([
@@ -158,7 +160,7 @@ def _ensure_sfx_assets() -> Tuple[Path, Path]:
         except Exception:
             pass
 
-    # 2. Hook Boom: Deep sub-bass cinematic trailer impact at video start (0.0s)
+    # 2. Hook Boom
     if not boom_path.exists() or boom_path.stat().st_size == 0:
         try:
             filter_boom = (
@@ -178,9 +180,44 @@ def _ensure_sfx_assets() -> Tuple[Path, Path]:
         except Exception:
             pass
 
-    return whoosh_path, boom_path
+    # 3. Timeline Clock Tick (for dated / map_timeline scenes)
+    if not tick_path.exists() or tick_path.stat().st_size == 0:
+        try:
+            subprocess.run([
+                ffmpeg, "-y", "-f", "lavfi",
+                "-i", "sine=frequency=1650:duration=0.14,afade=t=out:st=0.02:d=0.11,volume=0.28",
+                "-c:a", "libmp3lame", "-q:a", "4",
+                str(tick_path)
+            ], capture_output=True, timeout=10)
+        except Exception:
+            pass
 
-_ensure_sfx_assets()
+    # 4. Archival Paper / Dossier Texture (for archival_document scenes)
+    if not paper_path.exists() or paper_path.stat().st_size == 0:
+        try:
+            subprocess.run([
+                ffmpeg, "-y", "-f", "lavfi",
+                "-i", "anoisesrc=color=white:duration=0.28:amplitude=0.25,highpass=f=1800,lowpass=f=5200,afade=t=in:st=0:d=0.04,afade=t=out:st=0.08:d=0.18,volume=0.28",
+                "-c:a", "libmp3lame", "-q:a", "4",
+                str(paper_path)
+            ], capture_output=True, timeout=10)
+        except Exception:
+            pass
+
+    return {
+        "whoosh": whoosh_path,
+        "boom": boom_path,
+        "doc_tick": tick_path,
+        "paper_flip": paper_path,
+    }
+
+
+def _ensure_sfx_assets() -> Tuple[Path, Path]:
+    """Legacy tuple helper returning (whoosh_path, boom_path)."""
+    sfx_map = _ensure_all_sfx_assets()
+    return sfx_map["whoosh"], sfx_map["boom"]
+
+_ensure_all_sfx_assets()
 
 
 def download_file(url: str, dest_path: Path, timeout: int = 25) -> bool:
@@ -562,8 +599,17 @@ def create_overlay_image(
                     if is_vertical:
                         sub_y = int(height * 0.68) - (box_sub_h // 2)
                     else:
-                        bottom_margin = int(60 * scale_factor)
+                        bottom_margin = int(84 * scale_factor)
                         sub_y = height - box_sub_h - bottom_margin
+
+                # Soft bottom gradient scrim for broadcast contrast over bright sky/snow footage
+                if "bottom" in pos_low or (not pos_low):
+                    scrim_h = int(height * 0.20)
+                    scrim_y0 = height - scrim_h
+                    for sy in range(scrim_y0, height, 3):
+                        frac = (sy - scrim_y0) / max(1, scrim_h)
+                        alpha_sc = int(125 * (frac ** 1.4))
+                        draw.line([(0, sy), (width, sy)], fill=(4, 8, 16, alpha_sc), width=3)
 
                 # Backdrop styling
                 if not is_no_box:
@@ -653,6 +699,143 @@ def create_overlay_image(
         print(f"Error generating overlay: {e}")
         return False
 
+
+def create_timed_subtitle_overlays(
+    width: int,
+    height: int,
+    scene_no: str,
+    output_dir: Path,
+    scene_text: str,
+    duration: float,
+    show_badge: bool = False,
+    badge_style: str = "Pill (#01)",
+    badge_position: str = "Top Left",
+    subtitle_style: str = "Creator Viral",
+    epistemic_tag: str = "",
+    timeline_label: str = "",
+    subtitle_position: str = "Bottom",
+    subtitle_scale: float = 1.0,
+) -> Tuple[Optional[Path], List[Tuple[Path, float, float]]]:
+    """
+    Splits longer narration lines (>7 words) into synced 4-6 word dynamic subtitle phrases
+    so captions stay snappy and visually rhythmic without requiring heavy ML aligners.
+    Returns (base_badge_overlay_path, [(chunk_png_path, start_sec, end_sec), ...]).
+    """
+    words = (scene_text or "").strip().split()
+    if len(words) <= 7 or duration < 3.0:
+        return None, []
+
+    chunk_size = 5 if width >= height else 4
+    chunks: List[str] = []
+    for idx in range(0, len(words), chunk_size):
+        seg = words[idx : idx + chunk_size]
+        # Avoid lonely 1-2 word orphan tail by folding into previous chunk
+        if len(seg) <= 2 and chunks:
+            chunks[-1] = f"{chunks[-1]} {' '.join(seg)}".strip()
+        else:
+            chunks.append(" ".join(seg))
+
+    if len(chunks) <= 1:
+        return None, []
+
+    base_overlay: Optional[Path] = None
+    if show_badge or epistemic_tag or timeline_label:
+        base_p = output_dir / f"overlay_{scene_no}_base.png"
+        if create_overlay_image(
+            width=width,
+            height=height,
+            scene_no=scene_no,
+            output_png=base_p,
+            scene_text=None,
+            show_badge=show_badge,
+            badge_style=badge_style,
+            badge_position=badge_position,
+            show_subtitle=False,
+            epistemic_tag=epistemic_tag,
+            timeline_label=timeline_label,
+        ):
+            base_overlay = base_p
+
+    # Weight chunk timings proportionally by spoken character length
+    weights = [max(4, len(c)) for c in chunks]
+    total_w = float(sum(weights))
+    timed_list: List[Tuple[Path, float, float]] = []
+    t_cur = 0.0
+    for c_idx, (chunk_txt, w_val) in enumerate(zip(chunks, weights)):
+        c_dur = duration * (w_val / total_w)
+        t_end = duration if c_idx == len(chunks) - 1 else min(duration, round(t_cur + c_dur, 2))
+        chunk_png = output_dir / f"overlay_{scene_no}_t{c_idx}.png"
+        ok = create_overlay_image(
+            width=width,
+            height=height,
+            scene_no=scene_no,
+            output_png=chunk_png,
+            scene_text=chunk_txt,
+            show_badge=False,
+            show_subtitle=True,
+            subtitle_style=subtitle_style,
+            subtitle_position=subtitle_position,
+            subtitle_scale=subtitle_scale,
+        )
+        if ok and chunk_png.exists():
+            timed_list.append((chunk_png, round(t_cur, 2), round(t_end, 2)))
+        t_cur = t_end
+
+    if not timed_list:
+        return None, []
+    return base_overlay, timed_list
+
+
+def _prepare_portrait_blur_backdrop(
+    media_path: Path,
+    target_w: int,
+    target_h: int,
+    temp_dir: Path,
+) -> Optional[Path]:
+    """
+    When placing a portrait/vertical archival image into a 16:9 horizontal frame,
+    builds a cinema blurred-glass backdrop so faces and heads are never cropped off.
+    Returns path to composite JPEG, or None if source is already landscape/compatible.
+    """
+    if target_w <= target_h:
+        return None
+    try:
+        with Image.open(media_path) as src_im:
+            src_w, src_h = src_im.size
+            if src_w <= 0 or src_h <= 0:
+                return None
+            if (src_w / float(src_h)) >= 0.85:
+                return None
+
+            rgb_src = src_im.convert("RGB")
+            # Blurred darkened backdrop covering full 16:9 canvas
+            bg_scale = max(target_w / src_w, target_h / src_h)
+            bw, bh = max(target_w, int(src_w * bg_scale)), max(target_h, int(src_h * bg_scale))
+            bg_img = rgb_src.resize((bw, bh), Image.Resampling.BILINEAR)
+            left = (bw - target_w) // 2
+            top = (bh - target_h) // 2
+            bg_img = bg_img.crop((left, top, left + target_w, top + target_h))
+            bg_img = bg_img.filter(ImageFilter.GaussianBlur(radius=22))
+            dark_tint = Image.new("RGB", (target_w, target_h), (8, 12, 22))
+            bg_img = Image.blend(bg_img, dark_tint, alpha=0.52)
+
+            # Fit full sharp portrait cleanly inside 88% height with crisp border
+            fg_scale = min((target_w * 0.82) / src_w, (target_h * 0.90) / src_h)
+            fw, fh = max(2, int(src_w * fg_scale)), max(2, int(src_h * fg_scale))
+            fg_img = rgb_src.resize((fw, fh), Image.Resampling.LANCZOS)
+            px = (target_w - fw) // 2
+            py = (target_h - fh) // 2
+            draw = ImageDraw.Draw(bg_img)
+            draw.rectangle([px - 4, py - 4, px + fw + 3, py + fh + 3], outline=(212, 175, 55), width=2)
+            bg_img.paste(fg_img, (px, py))
+
+            out_blur = temp_dir / f"_blur_{media_path.stem}.jpg"
+            out_blur.parent.mkdir(parents=True, exist_ok=True)
+            bg_img.save(out_blur, "JPEG", quality=92)
+            return out_blur
+    except Exception:
+        return None
+
 def create_fallback_slide(
     output_path: Path,
     width: int = 1920,
@@ -719,6 +902,18 @@ def create_fallback_slide(
         print(f"Error creating fallback slide: {e}")
         return False
 
+def _probe_duration_seconds(media_path: Path) -> float:
+    ffmpeg = get_ffmpeg_path()
+    try:
+        r = subprocess.run([ffmpeg, "-i", str(media_path)], stderr=subprocess.PIPE, stdout=subprocess.PIPE, text=True, timeout=12)
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:[.,]\d+)?)", r.stderr)
+        if m:
+            return max(0.2, float(m.group(1)) * 3600 + float(m.group(2)) * 60 + float(m.group(3).replace(",", ".")))
+    except Exception:
+        pass
+    return 4.0
+
+
 def process_scene_clip(
     media_path: Path,
     output_path: Path,
@@ -736,26 +931,33 @@ def process_scene_clip(
     whoosh_sfx: bool = True,
     sfx_vol: float = 0.35,
     long_video_mode: bool = False,
+    timed_overlays: Optional[List[Tuple[Path, float, float]]] = None,
+    shot_type: str = "",
+    smooth_cuts: bool = False,
 ) -> bool:
     """
     Master Human Pro Video Processor:
+    - Smart portrait blur-glass framing (never crops faces/heads on 16:9)
     - Ken Burns dynamic documentary camera zoom for photos (alternating Zoom-In, Zoom-Out, Pan)
-    - Loops and normalizes video clips to exact audio duration seamlessly
-    - Muxes natural human speech voiceover audio track
-    - Smooth Whoosh audio transition on scene cuts (high sensory retention)
-    - Pro documentary cinematic color grading (vignette + contrast pop)
-    - High-bitrate H.264 + AAC audio encoding with Web faststart
+    - Smart stock video action trim (skips slow 0s intros when clip has headroom)
+    - Timed phrase subtitle overlays + bottom gradient scrim readability
+    - Smooth cinema edge transitions (Cloud-safe for 20-min+ videos)
+    - Anti-clipping alimiter narration + multi-SFX documentary sound design
     """
     ffmpeg = get_ffmpeg_path()
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     fps = 30
     total_frames = max(30, int(duration * fps))
+    temp_blur_path: Optional[Path] = None
 
     cmd = [ffmpeg, "-y"]
 
     if is_image:
-        # Pre-scale and crop with 1.2x headroom buffer for zoompan (zero visual quality loss, 60% faster than 2x 4K)
+        # Preserve portrait/tall archival photos cleanly on 16:9 with blurred cinema backdrop
+        temp_blur_path = _prepare_portrait_blur_backdrop(media_path, target_w, target_h, output_path.parent)
+        effective_img_path = temp_blur_path or media_path
+
         bw = int(target_w * 1.2)
         bh = int(target_h * 1.2)
         bw = bw if bw % 2 == 0 else bw + 1
@@ -768,28 +970,20 @@ def process_scene_clip(
             style_choice = modes[scene_index % len(modes)]
         
         if "out" in style_choice:
-            # Smooth Zoom Out: starts slightly punched in (1.15) and gently reveals wider frame (1.0)
             kb_motion = f"zoompan=z='1.15-0.15*(on/{total_frames})':d={total_frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={target_w}x{target_h}:fps={fps}"
         elif "pan_lr" in style_choice or "left to right" in style_choice:
-            # Smooth Pan Left-to-Right
             kb_motion = f"zoompan=z='1.12':d={total_frames}:x='(iw-iw/zoom)*(on/{total_frames})':y='ih/2-(ih/zoom/2)':s={target_w}x{target_h}:fps={fps}"
         elif "pan_rl" in style_choice or "right to left" in style_choice:
-            # Smooth Pan Right-to-Left
             kb_motion = f"zoompan=z='1.12':d={total_frames}:x='(iw-iw/zoom)*(1-on/{total_frames})':y='ih/2-(ih/zoom/2)':s={target_w}x{target_h}:fps={fps}"
         else:
-            # Smooth Zoom In: starts standard (1.0) and slowly pushes in for suspense (1.15)
             kb_motion = f"zoompan=z='1.0+0.15*(on/{total_frames})':d={total_frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={target_w}x{target_h}:fps={fps}"
         
         base_video_filter = f"{scale_pad},{kb_motion},setsar=1"
-        cmd += ["-loop", "1", "-i", str(media_path)]
+        cmd += ["-loop", "1", "-i", str(effective_img_path)]
     else:
-        # Video clip: smart scaling + stream_loop guarantee to fill exact audio duration cleanly
         if fit_mode == "fit":
             scale_filter = f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps}"
-        else:  # 'cover' (fill frame cleanly, no black bars)
-            # High-Retention Dynamic Motion:
-            # For longer clips (>= 3.8s) or alternating scenes, apply a 1.08x subtle punch-in crop
-            # This simulates real multi-camera cuts without visual distortion
+        else:
             if duration >= 3.8 and (scene_index % 2 == 1):
                 pw = int(target_w * 1.08)
                 ph = int(target_h * 1.08)
@@ -800,12 +994,18 @@ def process_scene_clip(
                 scale_filter = f"scale={target_w}:{target_h}:force_original_aspect_ratio=increase,crop={target_w}:{target_h},setsar=1,fps={fps}"
         
         base_video_filter = scale_filter
-        cmd += ["-stream_loop", "-1", "-ss", "0", "-t", str(duration), "-i", str(media_path)]
+        src_vid_dur = _probe_duration_seconds(media_path)
+        trim_start = "1.0" if src_vid_dur > (duration + 2.5) else "0"
+        cmd += ["-stream_loop", "-1", "-ss", trim_start, "-t", str(duration), "-i", str(media_path)]
 
-    # High-Performance Cinematic Color Grading (Consistent documentary look across scenes)
+    # High-Performance Cinematic Color Grading (+ edge vignette)
     if cinematic_grade:
         grade_spec = COLOR_GRADE_CATALOG.get(color_grade_preset, COLOR_GRADE_CATALOG["cinematic_standard"])
         base_video_filter += f",{grade_spec['filter']}"
+
+    # Micro-smooth cinema cut edge polish (safe for 200+ clip 20-min timelines)
+    if smooth_cuts and scene_index > 0 and duration >= 1.2:
+        base_video_filter += ",fade=t=in:st=0:d=0.14"
 
     input_count = 1
     overlay_input_idx = None
@@ -814,21 +1014,35 @@ def process_scene_clip(
         overlay_input_idx = input_count
         input_count += 1
 
-    # Audio track (Mastered Human Narration + Automatic Cinematic Sound Design)
-    whoosh_path, boom_path = _ensure_sfx_assets()
+    timed_inputs: List[Tuple[int, float, float]] = []
+    if timed_overlays:
+        for t_path, t_start, t_end in timed_overlays:
+            if t_path and Path(t_path).exists():
+                cmd += ["-i", str(t_path)]
+                timed_inputs.append((input_count, float(t_start), float(t_end)))
+                input_count += 1
+
+    # Audio track (Mastered Narration with anti-clipping alimiter + Multi-SFX Sound Design)
+    sfx_map = _ensure_all_sfx_assets()
     has_custom_audio = bool(audio_path and Path(audio_path).exists() and Path(audio_path).stat().st_size > 0)
 
     active_sfx = None
     cur_sfx_vol = sfx_vol
     if whoosh_sfx and sfx_vol > 0.01:
-        if scene_index == 0 and boom_path.exists():
-            # Scene 1 Opening Hook Impact: Sub-bass trailer punch for instant viewer retention
-            active_sfx = boom_path
+        if scene_index == 0 and sfx_map["boom"].exists():
+            active_sfx = sfx_map["boom"]
             cur_sfx_vol = min(1.0, sfx_vol * 1.35)
-        elif scene_index > 0 and whoosh_path.exists():
-            # Scene Transitions: Crisp cinematic whoosh swish on cuts
-            active_sfx = whoosh_path
-            cur_sfx_vol = sfx_vol
+        elif shot_type == "archival_document" and sfx_map["paper_flip"].exists():
+            active_sfx = sfx_map["paper_flip"]
+            cur_sfx_vol = min(0.65, sfx_vol * 0.95)
+        elif shot_type == "map_timeline" and sfx_map["doc_tick"].exists():
+            active_sfx = sfx_map["doc_tick"]
+            cur_sfx_vol = min(0.55, sfx_vol * 0.85)
+        elif scene_index > 0 and (scene_index % 2 == 1) and sfx_map["whoosh"].exists():
+            active_sfx = sfx_map["whoosh"]
+            cur_sfx_vol = min(0.50, sfx_vol * 0.85)
+
+    edge_afade = ",afade=t=in:st=0:d=0.04" if (smooth_cuts and scene_index > 0 and duration >= 1.0) else ""
 
     if active_sfx:
         cmd += ["-i", str(active_sfx)]
@@ -841,8 +1055,8 @@ def process_scene_clip(
             input_count += 1
             audio_filter = (
                 f"[{sfx_input_idx}:a]volume={cur_sfx_vol},apad=whole_dur={duration}[sfx_a];"
-                f"[{audio_input_idx}:a]volume=1.28,apad=whole_dur={duration}[v_a];"
-                f"[v_a][sfx_a]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,aformat=channel_layouts=stereo:sample_rates=44100[a]"
+                f"[{audio_input_idx}:a]volume=1.10,alimiter=limit=0.92{edge_afade},apad=whole_dur={duration}[v_a];"
+                f"[v_a][sfx_a]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.94,aformat=channel_layouts=stereo:sample_rates=44100[a]"
             )
         else:
             audio_filter = (
@@ -853,17 +1067,28 @@ def process_scene_clip(
             cmd += ["-i", str(audio_path)]
             audio_input_idx = input_count
             input_count += 1
-            audio_filter = f"[{audio_input_idx}:a]volume=1.28,apad=whole_dur={duration},aformat=channel_layouts=stereo:sample_rates=44100[a]"
+            audio_filter = f"[{audio_input_idx}:a]volume=1.10,alimiter=limit=0.92{edge_afade},apad=whole_dur={duration},aformat=channel_layouts=stereo:sample_rates=44100[a]"
         else:
             cmd += ["-f", "lavfi", "-t", str(duration), "-i", "anullsrc=r=44100:cl=stereo"]
             audio_input_idx = input_count
             input_count += 1
             audio_filter = f"[{audio_input_idx}:a]aformat=channel_layouts=stereo:sample_rates=44100[a]"
 
+    v_steps = [f"[0:v]{base_video_filter}[v_s0]"]
+    cur_v_label = "[v_s0]"
+    step_num = 1
     if overlay_input_idx is not None:
-        filter_complex = f"[0:v]{base_video_filter}[bg];[bg][{overlay_input_idx}:v]overlay=0:0[v];{audio_filter}"
-    else:
-        filter_complex = f"[0:v]{base_video_filter}[v];{audio_filter}"
+        nxt_label = f"[v_s{step_num}]"
+        v_steps.append(f"{cur_v_label}[{overlay_input_idx}:v]overlay=0:0{nxt_label}")
+        cur_v_label = nxt_label
+        step_num += 1
+    for t_in_idx, t0, t1 in timed_inputs:
+        nxt_label = f"[v_s{step_num}]"
+        v_steps.append(f"{cur_v_label}[{t_in_idx}:v]overlay=0:0:enable='between(t,{t0:.2f},{t1:.2f})'{nxt_label}")
+        cur_v_label = nxt_label
+        step_num += 1
+    v_steps[-1] = v_steps[-1].rsplit(cur_v_label, 1)[0] + "[v]"
+    filter_complex = ";".join(v_steps) + f";{audio_filter}"
 
     best_enc, best_flags, _ = get_best_video_encoder()
     enc_flags = list(best_flags)
@@ -892,6 +1117,11 @@ def process_scene_clip(
 
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=140)
+        if temp_blur_path and temp_blur_path.exists():
+            try:
+                temp_blur_path.unlink(missing_ok=True)
+            except Exception:
+                pass
         if res.returncode == 0 and output_path.exists() and output_path.stat().st_size > 0:
             return True
         else:
@@ -1030,7 +1260,7 @@ def add_background_music_to_video(
 
     mix_inputs = ["[narr]"]
     filter_parts = [
-        f"[0:a]volume=1.30,aformat=channel_layouts=stereo:sample_rates=44100[narr]"
+        f"[0:a]alimiter=limit=0.92,aformat=channel_layouts=stereo:sample_rates=44100[narr]"
     ]
 
     if bgm_in_idx is not None:
@@ -1051,9 +1281,16 @@ def add_background_music_to_video(
         )
         mix_inputs.append("[amb_audio]")
 
-    filter_parts.append(
-        f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:duration=first:dropout_transition=0:normalize=0[aout]"
-    )
+    if dur >= 3.0:
+        filter_parts.append(
+            f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:duration=first:dropout_transition=0:normalize=0,"
+            f"loudnorm=I=-14:TP=-1.5:LRA=11,alimiter=limit=0.94[aout]"
+        )
+    else:
+        filter_parts.append(
+            f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:duration=first:dropout_transition=0:normalize=0,"
+            f"alimiter=limit=0.94[aout]"
+        )
     filter_complex = ";".join(filter_parts)
 
     cmd += [
@@ -1149,16 +1386,46 @@ def add_background_music_to_video(
     return False
 
 
-def _probe_duration_seconds(media_path: Path) -> float:
+def _xfade_batch_clips(batch_clips: List[Path], out_path: Path, transition_duration: float = 0.35) -> bool:
+    """Applies smooth xfade + acrossfade to a bounded batch (<= 15 clips) to stay Cloud-RAM safe."""
+    if len(batch_clips) == 1:
+        shutil.copy2(batch_clips[0], out_path)
+        return out_path.exists() and out_path.stat().st_size > 0
     ffmpeg = get_ffmpeg_path()
-    try:
-        r = subprocess.run([ffmpeg, "-i", str(media_path)], stderr=subprocess.PIPE, stdout=subprocess.PIPE, text=True, timeout=12)
-        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:[.,]\d+)?)", r.stderr)
-        if m:
-            return max(0.2, float(m.group(1)) * 3600 + float(m.group(2)) * 60 + float(m.group(3).replace(",", ".")))
-    except Exception:
-        pass
-    return 4.0
+    durs = [_probe_duration_seconds(p) for p in batch_clips]
+    td = min(0.5, max(0.2, float(transition_duration)))
+    if not all(d > td * 2.5 for d in durs):
+        return False
+    inputs = []
+    for p in batch_clips:
+        inputs.extend(["-i", str(p)])
+    v_filters = []
+    a_filters = []
+    cur_v = "[0:v]"
+    cur_a = "[0:a]"
+    cum = durs[0]
+    for idx in range(1, len(batch_clips)):
+        offset = max(0.1, round(cum - td, 3))
+        v_out = f"[v{idx}]" if idx < len(batch_clips) - 1 else "[vout]"
+        a_out = f"[a{idx}]" if idx < len(batch_clips) - 1 else "[aout]"
+        v_filters.append(f"{cur_v}[{idx}:v]xfade=transition=fade:duration={td}:offset={offset}{v_out}")
+        a_filters.append(f"{cur_a}[{idx}:a]acrossfade=d={td}{a_out}")
+        cur_v = v_out
+        cur_a = a_out
+        cum = cum + durs[idx] - td
+    fc = ";".join(v_filters + a_filters)
+    best_enc, best_flags, _ = get_best_video_encoder()
+    cmd_xf = [
+        ffmpeg, "-y", *inputs,
+        "-filter_complex", fc,
+        "-map", "[vout]", "-map", "[aout]",
+        "-c:v", best_enc, *best_flags,
+        "-c:a", "aac", "-b:a", "192k",
+        "-movflags", "+faststart",
+        str(out_path),
+    ]
+    r_xf = subprocess.run(cmd_xf, capture_output=True, text=True, timeout=max(300, len(batch_clips) * 20))
+    return r_xf.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0
 
 
 def merge_clips_to_final_video(
@@ -1199,44 +1466,27 @@ def merge_clips_to_final_video(
     temp_dir = output_video_path.parent / f"temp_merge_{int(time.time()*1000)}"
     temp_dir.mkdir(parents=True, exist_ok=True)
 
-    # Optional Strategy 0: Smooth Cinematic Dissolve (xfade) for <= 20 clips to remain fast & Cloud-safe
-    if transition_mode == "fade_dissolve" and 2 <= len(valid_clips) <= 20:
+    # Optional Strategy 0: Smooth Cinematic Dissolve (xfade) — single batch for <=15 clips, chunked for longer documentaries
+    if transition_mode == "fade_dissolve" and len(valid_clips) >= 2:
         try:
-            durs = [_probe_duration_seconds(p) for p in valid_clips]
-            td = min(0.5, max(0.2, float(transition_duration)))
-            if all(d > td * 2.5 for d in durs):
-                inputs = []
-                for p in valid_clips:
-                    inputs.extend(["-i", str(p)])
-                v_filters = []
-                a_filters = []
-                cur_v = "[0:v]"
-                cur_a = "[0:a]"
-                cum = durs[0]
-                for idx in range(1, len(valid_clips)):
-                    offset = max(0.1, round(cum - td, 3))
-                    v_out = f"[v{idx}]" if idx < len(valid_clips) - 1 else "[vout]"
-                    a_out = f"[a{idx}]" if idx < len(valid_clips) - 1 else "[aout]"
-                    v_filters.append(f"{cur_v}[{idx}:v]xfade=transition=fade:duration={td}:offset={offset}{v_out}")
-                    a_filters.append(f"{cur_a}[{idx}:a]acrossfade=d={td}{a_out}")
-                    cur_v = v_out
-                    cur_a = a_out
-                    cum = cum + durs[idx] - td
-                fc = ";".join(v_filters + a_filters)
-                best_enc, best_flags, _ = get_best_video_encoder()
-                cmd_xf = [
-                    ffmpeg, "-y", *inputs,
-                    "-filter_complex", fc,
-                    "-map", "[vout]", "-map", "[aout]",
-                    "-c:v", best_enc, *best_flags,
-                    "-c:a", "aac", "-b:a", "192k",
-                    "-movflags", "+faststart",
-                    str(output_video_path),
-                ]
-                r_xf = subprocess.run(cmd_xf, capture_output=True, text=True, timeout=max(300, len(valid_clips) * 20))
-                if r_xf.returncode == 0 and output_video_path.exists() and output_video_path.stat().st_size > 0:
+            if len(valid_clips) <= 15:
+                if _xfade_batch_clips(valid_clips, output_video_path, transition_duration):
                     shutil.rmtree(temp_dir, ignore_errors=True)
                     return True
+            else:
+                chunk_size = 10
+                chunk_outputs: List[Path] = []
+                batch_ok = True
+                for b_idx in range(0, len(valid_clips), chunk_size):
+                    chunk = valid_clips[b_idx : b_idx + chunk_size]
+                    c_out = temp_dir / f"xf_chunk_{b_idx}.mp4"
+                    if _xfade_batch_clips(chunk, c_out, transition_duration):
+                        chunk_outputs.append(c_out)
+                    else:
+                        batch_ok = False
+                        break
+                if batch_ok and chunk_outputs:
+                    valid_clips = chunk_outputs
         except Exception as xf_err:
             print(f"xfade transition fallback to fast concat: {xf_err}")
 

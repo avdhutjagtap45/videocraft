@@ -8,6 +8,7 @@ if str(ROOT) not in sys.path:
 
 from audio_qc import apply_pronunciation_guide, inspect_audio_levels, parse_pronunciation_glossary
 from qc_engine import run_automated_qc
+from tts_engine import compute_beat_prosody, format_speech_cadence, VOICE_CATALOG
 from video_engine import create_overlay_image, process_scene_clip
 
 
@@ -61,3 +62,13 @@ def test_automated_qc_passes_valid_1080p_video_and_flags_bad_scenes(tmp_path):
     assert report["summary"]["flagged_count"] == 1
     assert "repeated_asset_id" in report["flagged_scenes"][0]["flags"]
     assert "near_duplicate_visual" in report["flagged_scenes"][0]["flags"]
+
+
+def test_human_voice_prosody_and_story_cadence():
+    assert "en-US-SteffanNeural" in VOICE_CATALOG
+    r_hook, p_hook = compute_beat_prosody("hook", "unknown", "+0%")
+    r_twist, p_twist = compute_beat_prosody("twist", "disputed_theory", "+0%")
+    assert r_hook == "+2%" and p_hook == "+1Hz"
+    assert r_twist == "-4%" and p_twist == "-3Hz"
+    formatted = format_speech_cadence("Germany invaded Poland however the allies responded later.")
+    assert ", however" in formatted

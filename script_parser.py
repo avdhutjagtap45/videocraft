@@ -20,7 +20,8 @@ STOPWORDS = {
     'began', 'started', 'became', 'become', 'says', 'said', 'told', 'tells', 'think', 'thought',
     'felt', 'feel', 'see', 'saw', 'know', 'knew', 'look', 'looked', 'seemed', 'seems', 'made', 'make',
     'making', 'went', 'go', 'going', 'come', 'came', 'coming', 'like', 'get', 'got', 'getting',
-    'well', 'back', 'way', 'even', 'new', 'good', 'great', 'every'
+    'well', 'back', 'way', 'even', 'new', 'good', 'great', 'every',
+    'hello', 'welcome', 'friends', 'guys', 'talk', 'talking', 'video', 'channel', 'subscribe', 'teaches'
 }
 
 SAMPLE_PRESETS = {
@@ -131,6 +132,12 @@ THEMATIC_SCENARIOS = [
         "scenario": "Historic stone castle ruins and ancient monument architectural landscape",
         "keyword": "ancient ruins historical monument",
         "dalle": "Cinematic photorealistic capture of ancient stone castle ruins on a dramatic hillside under soft overcast skies, 8k historical epic cinematography"
+    },
+    {
+        "triggers": ["world war", "war", "battle", "hitler", "allied", "axis", "invaded", "surrendered", "soldiers", "military", "atomic", "hiroshima", "nagasaki"],
+        "scenario": "Historical war documentary archive and dramatic battlefield scenes",
+        "keyword": "world war history documentary",
+        "dalle": "Cinematic historical archival documentary photograph of world war era landscape and dramatic clouds, 35mm monochrome/toned film still, National Geographic style"
     }
 ]
 
@@ -307,9 +314,17 @@ MEDIA_MIX_RATIO = ["video", "video", "image", "video", "image"]
 
 GENERIC_PLACEHOLDERS = {
     "youtube_video", "youtube video", "untitled", "video", "asset", "project",
-    "my_video", "new video", ""
+    "my_video", "new video", "cinematic documentary", "cinematic", ""
 }
 generic_placeholders = GENERIC_PLACEHOLDERS
+
+
+def _word_match(trigger: str, text_lower: str) -> bool:
+    """Whole-word match for ASCII terms so 'ai' never matches 'britain' or 'star' matches 'started'."""
+    if trigger.isascii():
+        return bool(re.search(r"\b" + re.escape(trigger) + r"\b", text_lower))
+    return trigger in text_lower
+
 
 def detect_script_main_topic(script_text: str, custom_topic: str = "") -> str:
     """
@@ -325,16 +340,16 @@ def detect_script_main_topic(script_text: str, custom_topic: str = "") -> str:
     
     full_lower = script_text.lower()
     
-    # 1. Match against known thematic scenarios across the ENTIRE script
+    # 1. Match against known thematic scenarios across the ENTIRE script (whole-word!)
     best_entry = None
     max_hits = 0
     for entry in THEMATIC_SCENARIOS:
-        hits = sum(1 for t in entry["triggers"] if t in full_lower)
+        hits = sum(1 for t in entry["triggers"] if _word_match(t, full_lower))
         if hits > max_hits:
             max_hits = hits
             best_entry = entry
             
-    if best_entry and max_hits >= 1:
+    if best_entry and max_hits >= 2:
         return best_entry["keyword"]
         
     # 2. Extract most frequent meaningful subject words across the whole script
@@ -344,6 +359,9 @@ def detect_script_main_topic(script_text: str, custom_topic: str = "") -> str:
         counts = Counter(words)
         top_words = [w for w, c in counts.most_common(3)]
         return " ".join(top_words)
+
+    if best_entry and max_hits >= 1:
+        return best_entry["keyword"]
         
     return "cinematic documentary"
 

@@ -7,7 +7,7 @@ import threading
 import subprocess
 import concurrent.futures
 from pathlib import Path
-from typing import Optional, Dict
+from typing import Optional, Dict, List, Tuple
 
 import edge_tts
 from video_engine import get_ffmpeg_path
@@ -27,19 +27,22 @@ VOICE_CATALOG = {
     "en-IN-PrabhatNeural": "🇮🇳 Prabhat (Hinglish Male - Modern YouTube Creator)",
     "en-IN-NeerjaExpressiveNeural": "🇮🇳 Neerja (Hinglish Female - Ultra Expressive)",
 
-    # 🇺🇸 & 🇬🇧 English Global Voices
-    "en-US-ChristopherNeural": "🇺🇸 Christopher (Storyteller Male - Documentary / Mystery)",
+    # 🇺🇸 & 🇬🇧 English Global Voices (Verified Natural Storytelling Models)
+    "en-US-SteffanNeural": "🇺🇸 Steffan (Warm Human Documentary Narrator)",
+    "en-US-RogerNeural": "🇺🇸 Roger (Deep Resonant Storyteller Male)",
+    "en-US-ChristopherNeural": "🇺🇸 Christopher (Mystery & Suspense Male)",
+    "en-US-EricNeural": "🇺🇸 Eric (Calm Authoritative Documentary Male)",
+    "en-GB-RyanNeural": "🇬🇧 Ryan (BBC-Style British Documentary Male)",
     "en-US-JennyNeural": "🇺🇸 Jenny (Natural Crisp Female - Clean Narration)",
-    "en-US-GuyNeural": "🇺🇸 Guy (Casual Male - Modern Vlogger)",
-    "en-US-AriaNeural": "🇺🇸 Aria (Studio Female - Professional)",
-    "en-GB-RyanNeural": "🇬🇧 Ryan (British Accent Male - Sophisticated)",
+    "en-US-AriaNeural": "🇺🇸 Aria (Studio Female - Expressive)",
+    "en-US-GuyNeural": "🇺🇸 Guy (Conversational Male - Modern Creator)",
 
-    # 💎 Ultra-Realistic Human AI Studio (Zero Robotic Feel - Optional API Key)
-    "elevenlabs_adam": "💎 ElevenLabs Adam (Deep Human Storyteller - Studio Grade)",
-    "elevenlabs_rachel": "💎 ElevenLabs Rachel (Calm Narrative Female - Ultra Natural)",
-    "openai_onyx": "💎 OpenAI Onyx (Deep Cinematic Male - 100% Human)",
-    "openai_echo": "💎 OpenAI Echo (Warm Storyteller Male - Documentary)",
-    "openai_nova": "💎 OpenAI Nova (Crisp Professional Female - Studio)"
+    # 💎 Ultra-Realistic Human AI Studio (Optional Paid API Key Required)
+    "elevenlabs_adam": "💎 ElevenLabs Adam (Requires ElevenLabs Key)",
+    "elevenlabs_rachel": "💎 ElevenLabs Rachel (Requires ElevenLabs Key)",
+    "openai_onyx": "💎 OpenAI Onyx (Requires OpenAI Key)",
+    "openai_echo": "💎 OpenAI Echo (Requires OpenAI Key)",
+    "openai_nova": "💎 OpenAI Nova (Requires OpenAI Key)"
 }
 
 DEFAULT_VOICE = "mr-IN-ManoharNeural"
@@ -49,14 +52,16 @@ DEFAULT_OPENAI_KEY = os.environ.get("OPENAI_API_KEY", "")
 
 def format_speech_cadence(text: str) -> str:
     """
-    Cleans text and adds natural punctuation pauses so speech has human rhythm
-    and breathing intervals, completely avoiding breathless robotic delivery.
+    Cleans text and adds natural punctuation breath pauses so speech has human rhythm
+    and conversational intervals, avoiding flat breathless AI delivery.
     """
     if not text:
         return ""
     t = text.strip()
-    # Normalize dashes and colons to natural pause commas
-    t = re.sub(r'[\s]*[–—:][\s]*', ', ', t)
+    # Normalize dashes, semicolons, and colons to natural pause commas
+    t = re.sub(r'[\s]*[–—:;][\s]*', ', ', t)
+    # Add natural micro-breath pause before turning clauses when missing punctuation
+    t = re.sub(r'(?<![,.;!?])\s+\b(however|meanwhile|suddenly|eventually|instead|although)\b', r', \1', t, flags=re.IGNORECASE)
     # Ensure commas have space after
     t = re.sub(r',([^\s])', r', \1', t)
     # Ensure ellipsis doesn't get jammed
@@ -64,6 +69,37 @@ def format_speech_cadence(text: str) -> str:
     # Clean multiple spaces
     t = re.sub(r'\s+', ' ', t)
     return t.strip()
+
+
+def _shift_rate(base_rate: str, delta_pct: int) -> str:
+    """Safely shifts an Edge-TTS rate string like '+0%' or '+15%' by delta_pct."""
+    try:
+        cur = int(str(base_rate or "+0%").replace("%", "").strip())
+    except Exception:
+        cur = 0
+    nxt = max(-35, min(60, cur + delta_pct))
+    return f"+{nxt}%" if nxt >= 0 else f"{nxt}%"
+
+
+def compute_beat_prosody(
+    retention_beat: str = "",
+    epistemic_tag: str = "",
+    base_rate: str = "+0%",
+) -> Tuple[str, str]:
+    """
+    Returns (rate_str, pitch_str) tuned to documentary narrative emotion so consecutive scenes
+    carry human vocal variety instead of flat identical pitch/tempo.
+    """
+    beat = (retention_beat or "").lower()
+    if beat == "hook":
+        return _shift_rate(base_rate, 2), "+1Hz"
+    if beat in ("twist", "escalation"):
+        return _shift_rate(base_rate, -4), "-3Hz"
+    if beat == "payoff":
+        return _shift_rate(base_rate, -3), "-2Hz"
+    if beat == "evidence" or epistemic_tag == "fact":
+        return _shift_rate(base_rate, -2), "-2Hz"
+    return _shift_rate(base_rate, -1), "-1Hz"
 
 def estimate_speech_duration(text: str, speed: float = 1.0) -> float:
     """Estimates natural human speech duration based on word count with natural pacing (1.0x)."""
@@ -94,10 +130,42 @@ def get_audio_duration(audio_path: Path) -> float:
         print(f"Error measuring audio duration: {e}")
     return 4.0
 
-async def _synthesize_edge_tts(text: str, voice: str, output_path: Path, rate: str = "+0%"):
+async def _synthesize_edge_tts(text: str, voice: str, output_path: Path, rate: str = "+0%", pitch: str = "+0Hz"):
     clean_pacing_text = format_speech_cadence(text)
-    communicate = edge_tts.Communicate(text=clean_pacing_text, voice=voice, rate=rate)
+    communicate = edge_tts.Communicate(text=clean_pacing_text, voice=voice, rate=rate, pitch=pitch)
     await communicate.save(str(output_path))
+
+
+async def _synthesize_edge_tts_with_boundaries(
+    text: str,
+    voice: str,
+    output_path: Path,
+    rate: str = "+0%",
+    pitch: str = "-1Hz",
+) -> List[Tuple[float, float, str]]:
+    """Streams combined paragraph narration and collects exact millisecond SentenceBoundary cues."""
+    communicate = edge_tts.Communicate(
+        text=text,
+        voice=voice,
+        rate=rate,
+        pitch=pitch,
+        boundary="SentenceBoundary",
+    )
+    boundaries: List[Tuple[float, float, str]] = []
+    audio_bytes = bytearray()
+    async for chunk in communicate.stream():
+        ctype = chunk.get("type")
+        if ctype == "audio":
+            audio_bytes.extend(chunk.get("data", b""))
+        elif ctype == "SentenceBoundary":
+            st_sec = float(chunk.get("offset", 0)) / 10_000_000.0
+            dur_sec = float(chunk.get("duration", 0)) / 10_000_000.0
+            boundaries.append((st_sec, dur_sec, str(chunk.get("text", ""))))
+    if audio_bytes:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(output_path, "wb") as f:
+            f.write(audio_bytes)
+    return boundaries
 
 def _synthesize_elevenlabs(text: str, voice_key: str, output_path: Path, api_key: str = "") -> bool:
     """
@@ -250,13 +318,13 @@ def _synthesize_gtts_fallback(text: str, voice: str, output_path: Path, rate: st
 
 def humanize_vocal_audio(audio_path: Path) -> bool:
     """
-    Studio-Grade Vocal Humanizer & Broadcast Mastering Chain:
-    Transforms raw synthetic/digital TTS audio into warm, organic human speech:
-    - Highpass filter at 75Hz: cuts artificial sub-rumble and mic pops
-    - Bass boost at 210Hz (+3.2dB): adds natural human chest resonance
-    - Precision dip at 3400Hz (-2.4dB): removes the robotic synthetic digital buzz
-    - High-shelf treble roll-off at 6600Hz (-1.5dB): eliminates harsh metallic sibilance
-    - Dynamic broadcast vocal compressor: smooths syllable energy like a Shure SM7B studio mic
+    Studio-Grade Vocal Humanizer & Broadcast Booth Mastering Chain:
+    Transforms dry synthetic TTS into warm, natural microphone-recorded human storytelling:
+    - Highpass at 85Hz: eliminates synthetic sub-rumble
+    - Warm chest resonance at 180Hz (+2.0dB): natural human vocal body without boxiness
+    - Gentle sibilance/buzz dip at 4200Hz (-1.6dB) & airy roll-off at 7200Hz (-1.2dB)
+    - Smooth broadcast vocal compressor (attack 12ms, release 90ms) + anti-clipping limiter
+    - Subtle studio-booth micro-room reflection (aecho 12ms @ 0.06): removes dry "AI vacuum" feel
     """
     if not audio_path.exists() or audio_path.stat().st_size < 500:
         return False
@@ -264,12 +332,13 @@ def humanize_vocal_audio(audio_path: Path) -> bool:
         ffmpeg = get_ffmpeg_path()
         temp_human = audio_path.parent / f"_human_{audio_path.name}"
         filter_chain = (
-            "highpass=f=75,"
-            "bass=g=3.2:f=210,"
-            "equalizer=f=3400:t=q:w=1.4:g=-2.4,"
-            "treble=g=-1.5:f=6600,"
-            "acompressor=threshold=-18dB:ratio=3:attack=8:release=60:makeup=2.2,"
-            "volume=1.14"
+            "highpass=f=85,"
+            "bass=g=2.0:f=180,"
+            "equalizer=f=4200:t=q:w=1.5:g=-1.6,"
+            "treble=g=-1.2:f=7200,"
+            "acompressor=threshold=-20dB:ratio=2.2:attack=12:release=90:makeup=1.4,"
+            "aecho=0.9:0.92:12:0.06,"
+            "alimiter=limit=0.92"
         )
         cmd = [
             ffmpeg, "-y",
@@ -286,6 +355,143 @@ def humanize_vocal_audio(audio_path: Path) -> bool:
         print(f"Humanize audio error: {e}")
     return False
 
+def _resolve_free_edge_fallback(clean_text: str, requested_voice: str) -> str:
+    has_dev = any('\u0900' <= ch <= '\u097f' for ch in clean_text)
+    if has_dev:
+        return "mr-IN-ManoharNeural" if "mr-IN" in DEFAULT_VOICE else "hi-IN-MadhurNeural"
+    return "en-US-SteffanNeural"
+
+
+def synthesize_paragraph_story_voices(
+    scenes: List[Dict],
+    output_dir: Path,
+    voice: str = DEFAULT_VOICE,
+    rate: str = "+0%",
+    elevenlabs_key: str = "",
+    openai_key: str = "",
+    pronunciation_glossary: Optional[Dict[str, str]] = None,
+    group_size: int = 3,
+) -> Dict[str, Tuple[Path, float]]:
+    """
+    Paragraph-Context Human Storytelling Synthesizer:
+    Groups 3 consecutive scenes into one connected paragraph stream so Edge-TTS uses
+    natural cross-sentence rising/falling intonation, then slices cleanly via SentenceBoundary
+    timestamps. Returns {scene_no: (mp3_path, duration_sec)} for scenes cleanly sliced.
+    """
+    if not scenes:
+        return {}
+
+    # Paid studio APIs or custom keys stay per-scene for full fidelity
+    if (voice.startswith("elevenlabs_") and (elevenlabs_key.strip() or DEFAULT_ELEVENLABS_KEY)):
+        return {}
+    if (voice.startswith("openai_") and (openai_key.strip() or DEFAULT_OPENAI_KEY).startswith("sk-")):
+        return {}
+
+    eff_voice = voice
+    if voice.startswith(("elevenlabs_", "openai_")):
+        sample_blob = " ".join(str(s.get("text", "")) for s in scenes[:3])
+        eff_voice = _resolve_free_edge_fallback(sample_blob, voice)
+
+    try:
+        from audio_qc import apply_pronunciation_guide, trim_edge_silence
+    except Exception:
+        apply_pronunciation_guide = None
+        trim_edge_silence = None
+
+    ffmpeg = get_ffmpeg_path()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    synthesized: Dict[str, Tuple[Path, float]] = {}
+
+    for start_idx in range(0, len(scenes), max(1, group_size)):
+        group = scenes[start_idx : start_idx + group_size]
+        if len(group) < 2:
+            continue
+
+        cleaned_items: List[Tuple[str, str]] = []
+        valid_group = True
+        for sc in group:
+            raw_t = re.sub(r'[*#_~`>]', '', str(sc.get("text", ""))).strip()
+            raw_t = re.sub(r'\s+', ' ', raw_t)
+            if not raw_t:
+                valid_group = False
+                break
+            if apply_pronunciation_guide is not None:
+                raw_t = apply_pronunciation_guide(raw_t, use_default_historical=True, custom_glossary=pronunciation_glossary)
+            # Ensure exactly one terminal sentence punctuation mark so SentenceBoundary stays 1:1
+            raw_t = format_speech_cadence(raw_t)
+            inner = raw_t.rstrip(".!?।॥ ")
+            # Replace internal sentence-ending punctuation inside a single scene so SentenceBoundary stays 1:1
+            inner = re.sub(r"[.!?]+", ",", inner)
+            term = "." if not raw_t.endswith(("?", "!")) else raw_t[-1]
+            cleaned_items.append((str(sc.get("no", "")), f"{inner}{term}"))
+
+        if not valid_group or len(cleaned_items) != len(group):
+            continue
+
+        combined_text = " ".join(txt for _, txt in cleaned_items)
+        lead_sc = group[0]
+        eff_rate, eff_pitch = compute_beat_prosody(
+            lead_sc.get("retention_beat", ""),
+            lead_sc.get("epistemic_tag", ""),
+            base_rate=rate,
+        )
+
+        group_mp3 = output_dir / f"_para_grp_{start_idx}.mp3"
+        try:
+            with _tts_lock:
+                boundaries = _run_in_worker_thread(
+                    _synthesize_edge_tts_with_boundaries,
+                    combined_text,
+                    eff_voice,
+                    group_mp3,
+                    eff_rate,
+                    eff_pitch,
+                    timeout=35.0,
+                )
+        except Exception:
+            boundaries = []
+
+        if (
+            not group_mp3.exists()
+            or group_mp3.stat().st_size < 1000
+            or len(boundaries) != len(cleaned_items)
+        ):
+            group_mp3.unlink(missing_ok=True)
+            continue
+
+        # Slice exact sentence audio cleanly via FFmpeg and apply studio mastering
+        for b_idx, ((sc_no, _), (st_s, dur_s, _)) in enumerate(zip(cleaned_items, boundaries)):
+            if dur_s <= 0.2:
+                continue
+            out_scene_mp3 = output_dir / f"voice_{sc_no}.mp3"
+            slice_st = max(0.0, st_s - 0.04)
+            next_st = boundaries[b_idx + 1][0] if (b_idx + 1 < len(boundaries)) else (st_s + dur_s + 0.25)
+            slice_dur = max(0.4, min(dur_s + 0.14, (next_st - slice_st) + 0.04))
+            try:
+                cmd_sl = [
+                    ffmpeg, "-y",
+                    "-ss", f"{slice_st:.3f}",
+                    "-t", f"{slice_dur:.3f}",
+                    "-i", str(group_mp3),
+                    "-c:a", "libmp3lame", "-q:a", "2",
+                    str(out_scene_mp3),
+                ]
+                r_sl = subprocess.run(cmd_sl, capture_output=True, text=True, timeout=20)
+                if r_sl.returncode == 0 and out_scene_mp3.exists() and out_scene_mp3.stat().st_size > 400:
+                    humanize_vocal_audio(out_scene_mp3)
+                    if trim_edge_silence is not None:
+                        trim_edge_silence(out_scene_mp3)
+                    final_dur = get_audio_duration(out_scene_mp3)
+                    if final_dur > 0.3:
+                        synthesized[sc_no] = (out_scene_mp3, final_dur)
+            except Exception:
+                continue
+
+        group_mp3.unlink(missing_ok=True)
+
+    return synthesized
+
+
 def generate_human_voiceover(
     text: str,
     output_path: Path,
@@ -295,16 +501,19 @@ def generate_human_voiceover(
     openai_key: str = "",
     pronunciation_glossary: Optional[Dict[str, str]] = None,
     trim_silence: bool = True,
+    pitch: str = "",
+    retention_beat: str = "",
+    epistemic_tag: str = "",
     **kwargs
 ) -> Optional[float]:
     """
     Generates studio-grade natural human speech voiceover:
-    1. Ultra-Human Pro: ElevenLabs (Zero AI/robotic artifacts, real breathing & tone)
-    2. Ultra-Human Pro: OpenAI TTS HD (Onyx, Echo, Nova)
-    3. 100% Free Primary: Edge-TTS Neural Voice at natural 1.0x storytelling cadence
+    1. Ultra-Human Pro: ElevenLabs (Optional paid key)
+    2. Ultra-Human Pro: OpenAI TTS HD (Optional paid key)
+    3. 100% Free Primary: Edge-TTS Neural Voice with beat-aware pitch/cadence
     4. Free Secondary: Edge-TTS CLI fallback
     5. Bulletproof Fallback: Google TTS (gTTS) with natural tempo
-    6. Studio Vocal Humanizer & Broadcast Mastering Chain (SM7B warmth & compression)
+    6. Studio Vocal Humanizer & Booth Mastering Chain
     """
     if not text or not text.strip():
         return None
@@ -321,6 +530,14 @@ def generate_human_voiceover(
     except Exception:
         trim_edge_silence = None
 
+    eff_rate = rate
+    eff_pitch = pitch
+    if not eff_pitch:
+        if retention_beat or epistemic_tag:
+            eff_rate, eff_pitch = compute_beat_prosody(retention_beat, epistemic_tag, base_rate=rate)
+        else:
+            eff_pitch = "-1Hz"
+
     def _finalize_audio(path_obj: Path) -> float:
         humanize_vocal_audio(path_obj)
         if trim_silence and trim_edge_silence is not None:
@@ -335,23 +552,21 @@ def generate_human_voiceover(
         ok_el = _synthesize_elevenlabs(clean_text, voice, output_path, api_key=elevenlabs_key)
         if ok_el and output_path.exists() and output_path.stat().st_size > 500:
             return _finalize_audio(output_path)
-        # Fall back to free edge-tts voice if no key or error
-        voice = "mr-IN-ManoharNeural" if any('\u0900' <= ch <= '\u097f' for ch in clean_text) else "en-US-ChristopherNeural"
+        voice = _resolve_free_edge_fallback(clean_text, voice)
 
     # 2. Check OpenAI TTS HD if requested
     if voice.startswith("openai_"):
         ok_oa = _synthesize_openai_tts(clean_text, voice, output_path, api_key=openai_key)
         if ok_oa and output_path.exists() and output_path.stat().st_size > 500:
             return _finalize_audio(output_path)
-        # Fall back to free edge-tts voice if no key or error
-        voice = "mr-IN-ManoharNeural" if any('\u0900' <= ch <= '\u097f' for ch in clean_text) else "en-US-ChristopherNeural"
+        voice = _resolve_free_edge_fallback(clean_text, voice)
 
     # Use lock to guarantee zero WebSocket collision across parallel threads
     with _tts_lock:
         # 3. Edge-TTS Async (with 2 retries)
         for attempt in range(2):
             try:
-                _run_in_worker_thread(_synthesize_edge_tts, clean_text, voice, output_path, rate)
+                _run_in_worker_thread(_synthesize_edge_tts, clean_text, voice, output_path, eff_rate, eff_pitch)
                 if output_path.exists() and output_path.stat().st_size > 500:
                     return _finalize_audio(output_path)
             except Exception as e:
@@ -370,7 +585,8 @@ def generate_human_voiceover(
                 "--text", format_speech_cadence(clean_text),
                 "--write-media", str(output_path),
                 "--voice", voice,
-                "--rate", rate
+                "--rate", eff_rate,
+                "--pitch", eff_pitch,
             ]
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=35)
             if res.returncode == 0 and output_path.exists() and output_path.stat().st_size > 500:

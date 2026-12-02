@@ -70,6 +70,7 @@ _ENVIRONMENT_KEYWORDS = [
     (["temple", "ruins", "monument", "megalith", "fort", "castle", "मंदिर", "किला", "महल"], "Ancient stone temple & weathered megalithic ruins"),
     (["manuscript", "tablet", "file", "record", "classified", "document", "पांडुलिपि", "दस्तावेज"], "Archival library, weathered manuscripts & sealed dossiers"),
     (["lab", "radar", "lidar", "telescope", "technology", "server", "विज्ञान", "तकनीक"], "Scientific research observatory & scanning laboratory"),
+    (["war", "battle", "soldiers", "military", "army", "invaded", "surrendered", "bomb", "atomic", "युद्ध", "सैनिक"], "Historical warfare, cities & documentary archives"),
 ]
 
 _MOOD_RULES = [
@@ -108,15 +109,22 @@ _SHOT_SEQUENCE: List[tuple[ShotType, str]] = [
 ]
 
 
+def _trigger_hit(trigger: str, text_lower: str) -> bool:
+    """Whole-word match for ASCII triggers so 'star' does not match 'started'."""
+    if trigger.isascii():
+        return bool(re.search(r"\b" + re.escape(trigger) + r"\b", text_lower))
+    return trigger in text_lower
+
+
 def _classify_epistemic(text: str) -> tuple[EpistemicTag, str]:
     low = text.lower()
-    if any(m in low for m in _SPECULATION_MARKERS) or "?" in text:
-        if any(m in low for m in _DISPUTED_MARKERS):
+    if any(_trigger_hit(m.strip(), low) for m in _SPECULATION_MARKERS) or "?" in text:
+        if any(_trigger_hit(m.strip(), low) for m in _DISPUTED_MARKERS):
             return "disputed_theory", "Presents a contested hypothesis or alternative interpretation."
         return "speculation", "Frames a hypothetical question or speculative claim."
-    if any(m in low for m in _DISPUTED_MARKERS):
+    if any(_trigger_hit(m.strip(), low) for m in _DISPUTED_MARKERS):
         return "disputed_theory", "Highlights disagreement between mainstream consensus and anomalies."
-    if any(m in low for m in _FACT_MARKERS) or re.search(r"\b(1[0-9]{3}|20[0-2][0-9])\b", text):
+    if any(_trigger_hit(m.strip(), low) for m in _FACT_MARKERS) or re.search(r"\b(1[0-9]{3}|20[0-2][0-9])\b", text):
         return "fact", "References a dated historical record, site, or empirical observation."
     return "unknown", "Narrative transition or unverified general statement."
 
@@ -137,7 +145,7 @@ def _detect_period(text: str) -> tuple[str, str]:
 def _detect_environment(text: str, fallback: str) -> str:
     low = text.lower()
     for triggers, desc in _ENVIRONMENT_KEYWORDS:
-        if any(t in low for t in triggers):
+        if any(_trigger_hit(t, low) for t in triggers):
             return desc
     return fallback
 
@@ -145,7 +153,7 @@ def _detect_environment(text: str, fallback: str) -> str:
 def _detect_mood(text: str, is_hook: bool = False) -> str:
     low = text.lower()
     for triggers, mood in _MOOD_RULES:
-        if any(t in low for t in triggers):
+        if any(_trigger_hit(t, low) for t in triggers):
             return mood
     return "High-Tension Curiosity Hook" if is_hook else "Cinematic Documentary Intrigue"
 

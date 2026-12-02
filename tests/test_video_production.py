@@ -8,8 +8,11 @@ if str(ROOT) not in sys.path:
 
 from documentary_graphics import create_document_highlight_card, create_timeline_card
 from video_engine import (
+    BGM_DIR,
     COLOR_GRADE_CATALOG,
+    add_background_music_to_video,
     create_overlay_image,
+    create_timed_subtitle_overlays,
     merge_clips_to_final_video,
     process_scene_clip,
 )
@@ -110,3 +113,54 @@ def test_1080p_clip_render_and_xfade_merge(tmp_path):
     merged = tmp_path / "merged_xfade.mp4"
     assert merge_clips_to_final_video([c1, c2], merged, transition_mode="fade_dissolve", transition_duration=0.35)
     assert merged.exists() and merged.stat().st_size > 5000
+
+
+def test_timed_subtitles_portrait_blur_and_smooth_cuts(tmp_path):
+    portrait_img = tmp_path / "portrait_hist.jpg"
+    Image.new("RGB", (600, 1200), (140, 110, 80)).save(portrait_img)
+
+    base_ov, timed_list = create_timed_subtitle_overlays(
+        width=1920,
+        height=1080,
+        scene_no="04",
+        output_dir=tmp_path,
+        scene_text="On first September nineteen thirty nine Germany invaded Poland changing history forever.",
+        duration=4.5,
+        show_badge=False,
+        epistemic_tag="fact",
+        timeline_label="1939",
+    )
+    assert base_ov is not None and base_ov.exists()
+    assert len(timed_list) >= 2
+
+    out_clip = tmp_path / "portrait_smooth.mp4"
+    assert process_scene_clip(
+        media_path=portrait_img,
+        output_path=out_clip,
+        target_w=1920,
+        target_h=1080,
+        duration=4.5,
+        is_image=True,
+        overlay_path=base_ov,
+        timed_overlays=timed_list,
+        shot_type="map_timeline",
+        smooth_cuts=True,
+        scene_index=3,
+    )
+    assert out_clip.exists() and out_clip.stat().st_size > 5000
+
+    bgm = BGM_DIR / "Dark_Walk.mp3"
+    mastered = tmp_path / "mastered.mp4"
+    assert add_background_music_to_video(
+        out_clip,
+        bgm if bgm.exists() else None,
+        mastered,
+        bgm_volume=0.12,
+        ambient_key="cosmic_hum",
+    )
+    assert mastered.exists() and mastered.stat().st_size > 5000
+    from audio_qc import inspect_audio_levels
+    levels = inspect_audio_levels(mastered)
+    # Anti-clipping alimiter + loudnorm should keep true peak cleanly below -0.3 dB (never clipping at 0.0)
+    assert levels["max_volume"] <= -0.3
+    assert levels["clipping"] is False

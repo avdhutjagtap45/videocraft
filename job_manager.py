@@ -311,10 +311,22 @@ class BackgroundRenderManager:
                                 pronunciation_glossary=params.get("pronunciation_glossary"),
                                 enable_nasa=params.get("enable_nasa", True),
                                 enable_archive=params.get("enable_archive", True),
+                                auto_viral_hook=params.get("auto_viral_hook", True),
+                                enable_expert_agents=params.get("enable_expert_agents", True),
+                                custom_voice_path=params.get("custom_voice_path"),
                                 job_id=job_id,
                             )
 
                             if res and res.get("merged_video"):
+                                completion_targets = [Path(res["merged_video"])]
+                                if res.get("assets_zip"):
+                                    completion_targets.append(Path(res["assets_zip"]))
+                                for cp_t in completion_targets:
+                                    try:
+                                        if cp_t.exists():
+                                            os.utime(cp_t, None)
+                                    except Exception:
+                                        pass
                                 cls.update_job(
                                     job_id,
                                     progress=1.0,
@@ -323,11 +335,8 @@ class BackgroundRenderManager:
                                     checkpoint_stage="completed",
                                     result=res,
                                 )
-                                expiry_targets = [Path(res["merged_video"])]
-                                if res.get("assets_zip"):
-                                    expiry_targets.append(Path(res["assets_zip"]))
                                 cls.schedule_expiry_cleanup(
-                                    expiry_targets,
+                                    completion_targets,
                                     delay_seconds=cls.RETENTION_SECONDS,
                                     job_id=job_id,
                                 )

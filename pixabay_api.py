@@ -14,6 +14,7 @@ DEFAULT_OPENAI_KEY = os.environ.get("OPENAI_API_KEY", "")
 
 CACHE_DIR = Path(__file__).parent / "downloads" / "ai_generated"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
+_pollinations_cooldown_until: float = 0.0
 
 def generate_ai_image(
     prompt: str,
@@ -84,6 +85,10 @@ def generate_ai_image(
                 continue
 
     # 2. 100% Free FLUX.1 AI Photorealistic Generation (Midjourney Grade)
+    global _pollinations_cooldown_until
+    if time.time() < _pollinations_cooldown_until:
+        return None
+
     try:
         p_lower = clean_prompt.lower()
         enhanced_p = clean_prompt
@@ -94,8 +99,13 @@ def generate_ai_image(
         gen_w = min(1920, max(512, width))
         gen_h = min(1920, max(512, height))
         ai_url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?width={gen_w}&height={gen_h}&model=flux&nologo=true&seed={timestamp % 10000}"
-        resp = requests.get(ai_url, timeout=35, headers={"User-Agent": "Mozilla/5.0"})
-        if resp.status_code == 200 and len(resp.content) > 1000:
+        resp = requests.get(ai_url, timeout=25, headers={"User-Agent": "Mozilla/5.0"})
+        ctype = (resp.headers.get("content-type") or "").lower()
+        if resp.status_code in (402, 429):
+            _pollinations_cooldown_until = time.time() + 45.0
+            print("FLUX AI notice: Pollinations rate limit active; falling back to real stock/archive media.")
+            return None
+        if resp.status_code == 200 and len(resp.content) > 1000 and ("image" in ctype or not ctype):
             with open(dest_path, "wb") as f:
                 f.write(resp.content)
             return {
